@@ -84,7 +84,7 @@ fn attention(v: &Vault) -> Vec<AttentionItem> {
             v.person(pid).map(|p| format!(" ({})", p.name)).unwrap_or_default()
         }
     };
-    let shared_cats: Vec<_> = v.categories.iter().filter(|c| c.kind == CategoryKind::Shared).collect();
+    let shared_cats = |person: u64| v.categories_of(person).filter(|c| c.kind == CategoryKind::Shared);
     let item = |title: String, sub: String, warn: bool, person: u64, category: u64, account: u64| AttentionItem {
         title: title.into(),
         sub: sub.into(),
@@ -96,7 +96,7 @@ fn attention(v: &Vault) -> Vec<AttentionItem> {
 
     // Старые версии общих паролей и незаданные общие пароли.
     for p in &v.people {
-        for c in &shared_cats {
+        for c in shared_cats(p.id) {
             let accs = sorted_by_service(v.accounts.iter().filter(|a| a.person_id == p.id && a.category_id == c.id && !a.is_key()).collect());
             let latest = v.latest_version(p.id, c.id);
             let old: Vec<&Account> = accs.iter().copied().filter(|a| v.is_old(a)).collect();
@@ -151,7 +151,7 @@ fn attention(v: &Vault) -> Vec<AttentionItem> {
 
     // Давно не менявшиеся общие пароли (по дате текущей версии).
     for p in &v.people {
-        for c in &shared_cats {
+        for c in shared_cats(p.id) {
             let Some(latest) = v.latest_version(p.id, c.id) else { continue };
             let Some(years) = v.shared_version(p.id, c.id, latest).and_then(|x| util::years_since(&x.created)) else { continue };
             if years < STALE_YEARS {
@@ -206,7 +206,7 @@ fn attention(v: &Vault) -> Vec<AttentionItem> {
 fn shared_progress(v: &Vault) -> Vec<SharedProgress> {
     let mut out = Vec::new();
     for p in &v.people {
-        for c in v.categories.iter().filter(|c| c.kind == CategoryKind::Shared) {
+        for c in v.categories_of(p.id).filter(|c| c.kind == CategoryKind::Shared) {
             let Some(latest) = v.latest_version(p.id, c.id) else { continue };
             let accs: Vec<&Account> = v.accounts.iter().filter(|a| a.person_id == p.id && a.category_id == c.id && !a.is_key()).collect();
             let total = accs.len();
@@ -357,7 +357,7 @@ mod tests {
     fn key_records_do_not_ask_for_password() {
         let mut v = demo::vault();
         let family = v.find_person_by_name("Семейный").unwrap();
-        let trusted = v.find_category_by_name("Доверенные").unwrap();
+        let trusted = v.find_category_by_name(family, "Недоверенные").unwrap();
         let before = attention(&v).len();
         let id = v.alloc_id();
         v.accounts.push(Account { id, person_id: family, category_id: trusted, service: "Антивирус".into(), keys: vec!["AAAA-1111".into()], created: "2015-01-01T10:00:00+03:00".into(), ..Default::default() });

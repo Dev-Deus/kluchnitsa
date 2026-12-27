@@ -73,6 +73,13 @@ pub fn join_names(names: &[String]) -> String {
     }
 }
 
+/// Случайное число от 0 до `n - 1`.
+pub fn random_below(n: usize) -> usize {
+    let mut buf = [0u8; 4];
+    let _ = getrandom::fill(&mut buf);
+    u32::from_le_bytes(buf) as usize % n.max(1)
+}
+
 /// Пароль вида «kT9q-vQ2x-Hm7p-R4wz»: его удобно перепечатывать руками с другого компьютера.
 pub fn generate_password() -> String {
     const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";

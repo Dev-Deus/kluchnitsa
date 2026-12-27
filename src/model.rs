@@ -3,12 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::view::PALETTE_SIZE;
+
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Категория, с которой начинает новый профиль: записи без категории не бывает.
+pub const PLAIN_CATEGORY: &str = "Разное";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CategoryKind {
-    /// Один общий пароль на всю категорию (в каждом профиле свой), с версиями.
+    /// Один общий пароль на всю категорию, с версиями.
     Shared,
     /// У каждого аккаунта свой пароль.
     Individual,
@@ -22,9 +27,13 @@ pub struct Person {
     pub color: u8,
 }
 
+/// Категория одного профиля. Одинаковые названия в разных профилях — это разные категории.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Category {
     pub id: u64,
+    /// Чья категория. 0 — базу сохранила версия до 1.2.1: тогда категории были общими на все профили.
+    #[serde(default)]
+    pub person_id: u64,
     pub name: String,
     #[serde(default)]
     pub color: u8,
@@ -236,7 +245,7 @@ impl Vault {
             ("Уникальные", 1, CategoryKind::Individual),
         ] {
             let id = v.alloc_id();
-            v.categories.push(Category { id, name: name.into(), color, kind });
+            v.categories.push(Category { id, person_id: me, name: name.into(), color, kind });
         }
         v
     }
@@ -244,17 +253,106 @@ impl Vault {
     /// Приводит базу, сохранённую прошлыми версиями, к нынешнему виду. Вызывается после чтения файла.
     pub fn upgrade(&mut self) {
         self.accounts.iter_mut().for_each(Account::split_bind);
+        self.find_category_owners();
+        self.split_common_categories();
+        self.fill_empty_people();
     }
 
-    /// Переставляет категорию на место `to` в списке. `false` — она уже там.
+    /// Профили, у которых в категории есть записи или общий пароль, в порядке списка профилей.
+    fn category_users(&self, id: u64) -> Vec<u64> {
+        let used = |p: u64| self.accounts.iter().any(|a| a.person_id == p && a.category_id == id) || self.shared.iter().any(|s| s.person_id == p && s.category_id == id);
+        self.people.iter().map(|p| p.id).filter(|p| used(*p)).collect()
+    }
+
+    /// Находит хозяина категориям, у которых его нет: базу сохранила версия, где категории были общими.
+    fn find_category_owners(&mut self) {
+        let Some(first) = self.people.first().map(|p| p.id) else { return };
+        let lost: Vec<u64> = self.categories.iter().filter(|c| self.person(c.person_id).is_none()).map(|c| c.id).collect();
+        let (used, empty): (Vec<u64>, Vec<u64>) = lost.into_iter().partition(|id| !self.category_users(*id).is_empty());
+        for id in used {
+            let owner = self.category_users(id)[0];
+            self.categories.iter_mut().filter(|c| c.id == id).for_each(|c| c.person_id = owner);
+        }
+        // пустые достаются первому профилю, если категории с таким названием у него ещё нет
+        for id in empty {
+            let name = self.category(id).map(|c| c.name.clone()).unwrap_or_default();
+            if self.find_category_by_name(first, &name).is_some() {
+                self.categories.retain(|c| c.id != id);
+            } else {
+                self.categories.iter_mut().filter(|c| c.id == id).for_each(|c| c.person_id = first);
+            }
+        }
+    }
+
+    /// Категория, которой пользуются несколько профилей, остаётся у хозяина, а остальные получают
+    /// свои такие же: записи, общие пароли, версии, название и цвет сохраняются.
+    fn split_common_categories(&mut self) {
+        let all: Vec<u64> = self.categories.iter().map(|c| c.id).collect();
+        for id in all {
+            let Some(common) = self.category(id).cloned() else { continue };
+            for person in self.category_users(id) {
+                if person == common.person_id {
+                    continue;
+                }
+                let own = self.find_category_by_name(person, &common.name).and_then(|x| self.category(x));
+                // объединять можно только категории без общего пароля: у общих разный счёт версий
+                let target = match own.filter(|c| c.kind == CategoryKind::Individual && common.kind == CategoryKind::Individual) {
+                    Some(c) => c.id,
+                    None => {
+                        let name = self.free_category_name(person, &common.name);
+                        let new = self.alloc_id();
+                        let after = self.categories.iter().rposition(|c| c.id == id).unwrap_or(0);
+                        self.categories.insert(after + 1, Category { id: new, person_id: person, name, ..common.clone() });
+                        new
+                    }
+                };
+                self.accounts.iter_mut().filter(|a| a.person_id == person && a.category_id == id).for_each(|a| a.category_id = target);
+                self.shared.iter_mut().filter(|s| s.person_id == person && s.category_id == id).for_each(|s| s.category_id = target);
+            }
+        }
+    }
+
+    fn free_category_name(&self, person: u64, name: &str) -> String {
+        let mut free = name.to_string();
+        let mut n = 2;
+        while self.find_category_by_name(person, &free).is_some() {
+            free = format!("{name} {n}");
+            n += 1;
+        }
+        free
+    }
+
+    /// У каждого профиля есть хотя бы одна категория.
+    pub fn fill_empty_people(&mut self) {
+        let empty: Vec<u64> = self.people.iter().map(|p| p.id).filter(|p| self.categories_of(*p).next().is_none()).collect();
+        for person_id in empty {
+            let id = self.alloc_id();
+            let color = (id % PALETTE_SIZE as u64) as u8;
+            self.categories.push(Category { id, person_id, name: PLAIN_CATEGORY.into(), color, kind: CategoryKind::Individual });
+        }
+    }
+
+    /// Категории профиля в том порядке, в каком они стоят в списке.
+    pub fn categories_of(&self, person: u64) -> impl Iterator<Item = &Category> {
+        self.categories.iter().filter(move |c| c.person_id == person)
+    }
+
+    /// Свои цвета записей профиля.
+    pub fn used_colors(&self, person: u64) -> Vec<u8> {
+        self.accounts.iter().filter(|a| a.person_id == person).filter_map(|a| a.color).collect()
+    }
+
+    /// Переставляет категорию на место `to` в списке её профиля. `false` — она уже там.
     pub fn move_category(&mut self, id: u64, to: usize) -> bool {
-        let Some(from) = self.categories.iter().position(|c| c.id == id) else { return false };
-        let to = to.min(self.categories.len() - 1);
+        let Some(person) = self.category(id).map(|c| c.person_id) else { return false };
+        let mine: Vec<usize> = (0..self.categories.len()).filter(|i| self.categories[*i].person_id == person).collect();
+        let Some(from) = mine.iter().position(|i| self.categories[*i].id == id) else { return false };
+        let to = to.min(mine.len() - 1);
         if from == to {
             return false;
         }
-        let category = self.categories.remove(from);
-        self.categories.insert(to, category);
+        let category = self.categories.remove(mine[from]);
+        self.categories.insert(mine[to], category);
         true
     }
 
@@ -407,25 +505,26 @@ impl Vault {
         self.people.iter().find(|p| p.name.trim().to_lowercase() == n).map(|p| p.id)
     }
 
-    pub fn find_category_by_name(&self, name: &str) -> Option<u64> {
+    pub fn find_category_by_name(&self, person: u64, name: &str) -> Option<u64> {
         let n = name.trim().to_lowercase();
-        self.categories.iter().find(|c| c.name.trim().to_lowercase() == n).map(|c| c.id)
+        self.categories_of(person).find(|c| c.name.trim().to_lowercase() == n).map(|c| c.id)
     }
 
     pub fn delete_account(&mut self, id: u64) {
         self.accounts.retain(|a| a.id != id);
     }
 
-    /// Удаляет профиль вместе с его аккаунтами и общими паролями. Возвращает, сколько аккаунтов ушло.
+    /// Удаляет профиль вместе с его категориями, аккаунтами и общими паролями. Возвращает, сколько аккаунтов ушло.
     pub fn delete_person(&mut self, id: u64) -> usize {
         let before = self.accounts.len();
         self.accounts.retain(|a| a.person_id != id);
         self.shared.retain(|s| s.person_id != id);
+        self.categories.retain(|c| c.person_id != id);
         self.people.retain(|p| p.id != id);
         before - self.accounts.len()
     }
 
-    /// Удаляет категорию во всех профилях вместе с её аккаунтами и общими паролями.
+    /// Удаляет категорию вместе с её аккаунтами и общим паролем. Другие профили не меняются.
     pub fn delete_category(&mut self, id: u64) -> usize {
         let before = self.accounts.len();
         self.accounts.retain(|a| a.category_id != id);
@@ -572,11 +671,99 @@ mod tests {
         assert!(v.person(family).is_none());
         assert!(v.shared.iter().all(|s| s.person_id != family));
 
-        let unique = v.find_category_by_name("Уникальные").unwrap();
+        assert!(v.categories.iter().all(|c| c.person_id != family));
+
+        let (me, work) = (v.people[0].id, v.people[1].id);
+        let unique = v.find_category_by_name(me, "Уникальные").unwrap();
         let unique_accounts = v.accounts.iter().filter(|a| a.category_id == unique).count();
+        let of_work = |v: &Vault| (v.accounts.iter().filter(|a| a.person_id == work).count(), v.categories_of(work).count());
+        let before = of_work(&v);
+        assert!(unique_accounts > 0 && before.0 > 0);
         assert_eq!(v.delete_category(unique), unique_accounts);
         assert!(v.category(unique).is_none());
         assert!(v.accounts.iter().all(|a| a.category_id != unique));
+        assert_eq!(of_work(&v), before, "удаление категории не трогает другой профиль");
+        assert!(v.find_category_by_name(work, "Уникальные").is_some());
+    }
+
+    /// База версии 1.2.0: категории общие, хозяина у них нет.
+    fn common_categories() -> Vault {
+        let mut v = Vault::new_default();
+        v.categories.iter_mut().for_each(|c| c.person_id = 0);
+        for name in ["Рабочий", "Новый"] {
+            let id = v.alloc_id();
+            v.people.push(Person { id, name: name.into(), color: 0 });
+        }
+        let (me, work) = (v.people[0].id, v.people[1].id);
+        let (trusted, unique) = (v.categories[0].id, v.categories[2].id);
+        for (person, n, password) in [(me, 3, "my-3"), (me, 4, "my-4"), (work, 1, "work-1"), (work, 2, "work-2")] {
+            v.insert_shared_version(person, trusted, n, password, "t");
+        }
+        for (person_id, category_id, service, shared_version) in [(me, trusted, "Ozon", Some(3)), (work, trusted, "Jira", Some(1)), (work, unique, "VPN", None)] {
+            let id = v.alloc_id();
+            v.accounts.push(Account { id, person_id, category_id, service: service.into(), shared_version, password: if shared_version.is_none() { "own".into() } else { String::new() }, ..Default::default() });
+        }
+        v
+    }
+
+    fn picture(v: &Vault) -> Vec<(String, Vec<String>)> {
+        v.people.iter().map(|p| (p.name.clone(), v.categories_of(p.id).map(|c| c.name.clone()).collect())).collect()
+    }
+
+    fn passwords(v: &Vault) -> Vec<(String, u64, Option<String>, bool, String)> {
+        v.accounts.iter().map(|a| (a.service.clone(), a.person_id, v.effective_password(a), v.is_old(a), v.category(a.category_id).map(|c| c.name.clone()).unwrap_or_default())).collect()
+    }
+
+    #[test]
+    fn common_categories_are_split_between_people() {
+        let mut v = common_categories();
+        let before = passwords(&v);
+        v.upgrade();
+        assert_eq!(passwords(&v), before, "записи, пароли и версии на месте");
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // «Уникальные» есть только у рабочего профиля, пустые «Недоверенные» достались первому, новый профиль начинает с «Разного»
+        let expected = vec![
+            ("Личный".to_string(), names(&["Доверенные", "Недоверенные"])),
+            ("Рабочий".to_string(), names(&["Доверенные", "Уникальные"])),
+            ("Новый".to_string(), names(&["Разное"])),
+        ];
+        assert_eq!(picture(&v), expected);
+        for a in &v.accounts {
+            assert_eq!(v.category(a.category_id).unwrap().person_id, a.person_id, "{}", a.service);
+        }
+        assert!(v.shared.iter().all(|s| v.category(s.category_id).unwrap().person_id == s.person_id));
+
+        let once = serde_json::to_string(&v).unwrap();
+        v.upgrade();
+        assert_eq!(serde_json::to_string(&v).unwrap(), once, "второй раз раскладывать нечего");
+
+        // прежняя версия открыла и сохранила новую базу: хозяева пропали, а запись попала в чужую категорию
+        let (me, work) = (v.people[0].id, v.people[1].id);
+        let mine = v.find_category_by_name(me, "Доверенные").unwrap();
+        v.insert_shared_version(work, mine, 1, "work-other", "t");
+        let id = v.alloc_id();
+        v.accounts.push(Account { id, person_id: work, category_id: mine, service: "Confluence".into(), shared_version: Some(1), ..Default::default() });
+        v.categories.iter_mut().for_each(|c| c.person_id = 0);
+        let before = passwords(&v).into_iter().map(|x| (x.0, x.1, x.2)).collect::<Vec<_>>();
+        v.upgrade();
+        assert_eq!(passwords(&v).into_iter().map(|x| (x.0, x.1, x.2)).collect::<Vec<_>>(), before);
+        assert_eq!(picture(&v)[1].1, names(&["Доверенные 2", "Доверенные", "Уникальные"]), "две общие категории не смешиваются");
+        assert!(v.accounts.iter().all(|a| v.category(a.category_id).unwrap().person_id == a.person_id));
+        assert!(v.people.iter().all(|p| v.categories_of(p.id).next().is_some()));
+    }
+
+    #[test]
+    fn each_person_orders_own_categories() {
+        let mut v = crate::demo::vault();
+        let (me, work) = (v.people[0].id, v.people[1].id);
+        let order = |v: &Vault, p: u64| v.categories_of(p).map(|c| c.name.clone()).collect::<Vec<_>>();
+        let (mine, theirs) = (order(&v, me), order(&v, work));
+        let last = v.categories_of(work).last().unwrap().id;
+        assert!(v.move_category(last, 0));
+        assert_eq!(order(&v, work), theirs.iter().rev().cloned().collect::<Vec<_>>());
+        assert_eq!(order(&v, me), mine);
+        assert!(v.move_category(last, 9));
+        assert_eq!(order(&v, work), theirs);
     }
 
     #[test]

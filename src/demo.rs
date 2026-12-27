@@ -27,9 +27,9 @@ pub fn vault() -> Vault {
     let untrusted = v.alloc_id();
     let unique = v.alloc_id();
     v.categories = vec![
-        Category { id: trusted, name: "Доверенные".into(), color: 0, kind: CategoryKind::Shared },
-        Category { id: untrusted, name: "Недоверенные".into(), color: 5, kind: CategoryKind::Shared },
-        Category { id: unique, name: "Уникальные".into(), color: 1, kind: CategoryKind::Individual },
+        Category { id: trusted, person_id: 0, name: "Доверенные".into(), color: 0, kind: CategoryKind::Shared },
+        Category { id: untrusted, person_id: 0, name: "Недоверенные".into(), color: 5, kind: CategoryKind::Shared },
+        Category { id: unique, person_id: 0, name: "Уникальные".into(), color: 1, kind: CategoryKind::Individual },
     ];
     v.insert_shared_version(personal, trusted, 3, "Copper-Fox-18", "2024-05-02T10:00:00+03:00");
     v.insert_shared_version(personal, trusted, 4, "Granite-Owl-73", "2026-03-12T10:00:00+03:00");
@@ -120,5 +120,7 @@ pub fn vault() -> Vault {
         updated: "2026-03-20T10:00:00+03:00".into(),
         ..Default::default()
     });
+    // раскладывает категории по профилям
+    v.upgrade();
     v
 }

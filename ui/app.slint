@@ -772,56 +772,90 @@ component FieldLabel inherits Text {
 }
 
 // Кружки с цветами; -1 — «как у категории».
-component ColorPicker inherits FlexboxLayout {
+component Swatch inherits Rectangle {
+    in property <bool> picked;
+    in property <string> label;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    border-width: root.picked ? 3px : 1px;
+    border-color: root.picked ? Theme.ink : Theme.line3;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    @children
+}
+
+// Палитра: «Случайный» (-2), цвет категории (-1), если его можно взять, и сами цвета.
+component ColorPicker inherits VerticalLayout {
     in property <bool> can-inherit;
     in-out property <int> current;
+    property <int> before: root.can-inherit ? 2 : 1;
+    property <length> step: 40px;
+    property <int> per-row: max(1, floor((tiles.width + 8px) / root.step));
     spacing: 8px;
-    if root.can-inherit: Rectangle {
-        width: 32px;
-        height: 32px;
-        border-radius: 16px;
-        background: Theme.surface;
-        border-width: root.current < 0 ? 3px : 1px;
-        border-color: root.current < 0 ? Theme.ink : Theme.line3;
-        accessible-role: button;
-        accessible-label: "Как у категории";
-        accessible-action-default => {
-            root.current = -1;
+    tiles := Rectangle {
+        height: ceil((Theme.pal-fg.length + root.before) / root.per-row) * root.step - 8px;
+        Swatch {
+            x: 0;
+            y: 0;
+            label: "Случайный цвет";
+            picked: root.current == -2;
+            background: @linear-gradient(135deg, #F0544F 0%, #F2A33A 28%, #3DBB78 54%, #3F8CF3 78%, #A45BE8 100%);
+            clicked => {
+                root.current = -2;
+            }
+            Text {
+                text: "?";
+                color: white;
+                font-size: 16px;
+                font-weight: 700;
+            }
         }
-        Text {
-            text: "А";
-            color: Theme.sec;
-            font-size: 13px;
-            font-weight: 600;
-        }
-        TouchArea {
-            mouse-cursor: pointer;
+        if root.can-inherit: Swatch {
+            x: root.per-row > 1 ? root.step : 0px;
+            y: root.per-row > 1 ? 0px : root.step;
+            label: "Как у категории";
+            picked: root.current == -1;
+            background: Theme.surface;
             clicked => {
                 root.current = -1;
             }
+            Text {
+                text: "А";
+                color: Theme.sec;
+                font-size: 13px;
+                font-weight: 600;
+            }
         }
-    }
-    for c[i] in Theme.pal-fg: Rectangle {
-        width: 32px;
-        height: 32px;
-        border-radius: 16px;
-        background: c;
-        border-width: root.current == i ? 3px : 1px;
-        border-color: root.current == i ? Theme.ink : Theme.line3;
-        accessible-role: button;
-        accessible-label: "Цвет \{i + 1}";
-        accessible-action-default => {
-            root.current = i;
-        }
-        TouchArea {
-            mouse-cursor: pointer;
+        for c[i] in Theme.pal-fg: Swatch {
+            x: mod(i + root.before, root.per-row) * root.step;
+            y: floor((i + root.before) / root.per-row) * root.step;
+            label: "Цвет \{i + 1}";
+            picked: root.current == i;
+            background: c;
             clicked => {
                 root.current = i;
             }
         }
     }
+    Text {
+        text: (root.current == -1 ? "Цвет будет как у категории." : root.current == -2 ? "Случайный: программа сама подберёт цвет, которого пока меньше всего." : "«?» — случайный цвет.")
+            + (root.can-inherit && root.current != -1 ? " «А» — как у категории." : "");
+        color: Theme.dim;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
 }
-
 export component AppWindow inherits Window {
     title: "Ключница";
     icon: @image-url("icon.png");
@@ -926,6 +960,7 @@ export component AppWindow inherits Window {
     in-out property <int> category-color;
     in-out property <int> category-place;
     in property <int> category-total;
+    in property <string> category-owner;
     in property <string> shared-title;
     in property <string> shared-info;
     in-out property <string> shared-password;
@@ -2133,11 +2168,6 @@ export component AppWindow inherits Window {
                 can-inherit: true;
                 current <=> root.form-color;
             }
-            Text {
-                text: "«А» — цвет категории.";
-                color: Theme.dim;
-                font-size: 12px;
-            }
         }
         VerticalLayout {
             spacing: 6px;
@@ -2156,7 +2186,7 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
         title: root.person-edit ? "Изменить профиль" : "Новый профиль";
-        subtitle: root.person-edit ? "Новое название и цвет сразу появятся везде." : "У профиля свои аккаунты и свои общие пароли в каждой категории. Например, отдельный профиль для работы или для каждого члена семьи.";
+        subtitle: root.person-edit ? "Новое название и цвет сразу появятся везде." : "У профиля свои категории, аккаунты и общие пароли. Например, отдельный профиль для работы или для каждого члена семьи.";
         error: root.dialog-error;
         card-width: 580px;
         extra-text: root.person-edit ? "Удалить" : "";
@@ -2202,7 +2232,7 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
         title: root.category-edit ? "Изменить категорию" : "Новая категория";
-        subtitle: root.category-edit ? "Новое название и цвет сразу появятся везде." : "Например «Игры» или «Госсервисы». Категория есть во всех профилях.";
+        subtitle: root.category-edit ? "Новое название и цвет сразу появятся везде." : "Например «Игры» или «Госсервисы». Появится только в профиле «\{root.category-owner}».";
         error: root.dialog-error;
         card-width: 580px;
         extra-text: root.category-edit ? "Удалить" : "";
@@ -2283,7 +2313,7 @@ export component AppWindow inherits Window {
             }
             OptionCard {
                 title: "Общий пароль на всю категорию";
-                text: "Как у доверенных: один пароль, версии и перенос аккаунтов на новую. В каждом профиле свой.";
+                text: "Как у доверенных: один пароль, версии и перенос аккаунтов на новую.";
                 checked: root.category-shared;
                 clicked => {
                     root.category-shared = true;

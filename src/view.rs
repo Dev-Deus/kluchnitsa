@@ -9,7 +9,7 @@ use crate::model::{Account, CategoryKind};
 use crate::{totp, util, App, AccountGroup, AccountRow, AppWindow, CodeItem, Detail, NavItem, SharedCard};
 
 /// Палитра: тёмная тема (цвет текста, цвет фона плашки) и светлая. Порядок как в ui\theme.slint.
-const PAL_DARK: [(u32, u32); 12] = [
+const PAL_DARK: [(u32, u32); 24] = [
     (0x6FD9C4, 0x12352F),
     (0xC1B3FF, 0x2B2550),
     (0x9DB4FF, 0x1F2A4A),
@@ -22,8 +22,20 @@ const PAL_DARK: [(u32, u32); 12] = [
     (0x7FD3F5, 0x15344A),
     (0xE3D96B, 0x39361A),
     (0xE29BF2, 0x3A1F42),
+    (0xC0E070, 0x2C3A14),
+    (0x5FE0A0, 0x103A28),
+    (0x5FDDE8, 0x0F383D),
+    (0x8F8BFF, 0x211F4F),
+    (0xFF7F98, 0x451B28),
+    (0xD9B08C, 0x3A2A1C),
+    (0xB9B77A, 0x2F2E18),
+    (0x9FB6C8, 0x212D37),
+    (0xD48AB8, 0x3A1E30),
+    (0x6FA8FF, 0x132A52),
+    (0xE07A7A, 0x3B1A1A),
+    (0xF0F1F3, 0x3A3D46),
 ];
-const PAL_LIGHT: [(u32, u32); 12] = [
+const PAL_LIGHT: [(u32, u32); 24] = [
     (0x0B6B5D, 0xD9F2EC),
     (0x5A3DC8, 0xECE8FD),
     (0x2448C9, 0xE3EAFC),
@@ -36,8 +48,31 @@ const PAL_LIGHT: [(u32, u32); 12] = [
     (0x0F6A94, 0xDDF0F9),
     (0x7A6B00, 0xF6F1CC),
     (0x8E2FA6, 0xF4E3F8),
+    (0x4F6B00, 0xEBF5CF),
+    (0x0A7048, 0xD8F4E6),
+    (0x0B6874, 0xD8F2F5),
+    (0x4239C4, 0xE8E7FD),
+    (0xC21F4E, 0xFCE1E7),
+    (0x7A4B22, 0xF5E8DC),
+    (0x5F5C1A, 0xEFEED6),
+    (0x3B5A70, 0xE3EBF1),
+    (0x7E2F62, 0xF6E2EE),
+    (0x0B57D0, 0xDCE8FE),
+    (0x8C1D2B, 0xF7DEE0),
+    (0x1B1D22, 0xDEDFE2),
 ];
 pub const PALETTE_SIZE: u8 = PAL_DARK.len() as u8;
+
+/// Случайный цвет из тех, что встречаются реже всего: соседние записи не сливаются.
+pub fn random_color(used: impl IntoIterator<Item = u8>) -> u8 {
+    let mut times = [0usize; PALETTE_SIZE as usize];
+    for color in used {
+        times[color as usize % times.len()] += 1;
+    }
+    let least = times.iter().copied().min().unwrap_or(0);
+    let free: Vec<u8> = (0..PALETTE_SIZE).filter(|i| times[*i as usize] == least).collect();
+    free[util::random_below(free.len())]
+}
 
 thread_local! {
     static DARK: Cell<bool> = const { Cell::new(true) };
@@ -122,10 +157,10 @@ pub fn refresh(app: &mut App, ui: &AppWindow) {
     if v.person(app.person).is_none() {
         app.person = v.people.first().map(|p| p.id).unwrap_or(0);
     }
-    if app.category != 0 && v.category(app.category).is_none() {
+    let person = app.person;
+    if app.category != 0 && v.category(app.category).is_none_or(|c| c.person_id != person) {
         app.category = 0;
     }
-    let person = app.person;
 
     let people: Vec<NavItem> = v
         .people
@@ -154,7 +189,7 @@ pub fn refresh(app: &mut App, ui: &AppWindow) {
         bg: neutral().1,
         selected: app.category == 0,
     }];
-    for c in &v.categories {
+    for c in v.categories_of(person) {
         cats.push(NavItem {
             id: c.id as i32,
             name: c.name.clone().into(),
@@ -168,7 +203,7 @@ pub fn refresh(app: &mut App, ui: &AppWindow) {
     ui.set_categories(model(cats));
 
     let mut cards = Vec::new();
-    for c in v.categories.iter().filter(|c| c.kind == CategoryKind::Shared) {
+    for c in v.categories_of(person).filter(|c| c.kind == CategoryKind::Shared) {
         let accs: Vec<&&Account> = mine.iter().filter(|a| a.category_id == c.id && !a.is_key()).collect();
         // в категории одни ключи: общий пароль ей не нужен
         let only_keys = accs.is_empty() && mine.iter().any(|a| a.category_id == c.id);
@@ -222,8 +257,7 @@ pub fn refresh(app: &mut App, ui: &AppWindow) {
 
     if !visible.iter().any(|a| a.id == app.selected) {
         let first_in_order = v
-            .categories
-            .iter()
+            .categories_of(person)
             .find_map(|c| visible.iter().find(|a| a.category_id == c.id))
             .or(visible.first());
         app.selected = first_in_order.map(|a| a.id).unwrap_or(0);
@@ -232,7 +266,7 @@ pub fn refresh(app: &mut App, ui: &AppWindow) {
     let selected = app.selected;
 
     let mut groups = Vec::new();
-    for c in &v.categories {
+    for c in v.categories_of(person) {
         let rows: Vec<AccountRow> = visible
             .iter()
             .filter(|a| a.category_id == c.id)

@@ -10,9 +10,9 @@ use anyhow::{bail, Context, Result};
 use calamine::{open_workbook_auto, Data, Range, Reader};
 use rust_xlsxwriter::{Format, Workbook};
 
-use crate::model::{parse_keys, Account, BackupCode, Category, CategoryKind, Person, Vault};
+use crate::model::{parse_keys, Account, BackupCode, Category, CategoryKind, Person, Vault, PLAIN_CATEGORY};
 use crate::totp;
-use crate::view::PALETTE_SIZE;
+use crate::view::random_color;
 
 const ACCOUNTS_SHEET: &str = "Аккаунты";
 const SHARED_SHEET: &str = "Общие пароли";
@@ -265,20 +265,21 @@ impl Importer<'_> {
             return id;
         }
         let id = self.v.alloc_id();
-        let color = (self.v.people.len() as u8) % PALETTE_SIZE;
+        let color = random_color(self.v.people.iter().map(|p| p.color));
         self.v.people.push(Person { id, name: name.trim().to_string(), color });
         self.report.people += 1;
         id
     }
 
-    fn category(&mut self, name: &str, kind: Option<CategoryKind>) -> u64 {
-        if let Some(id) = self.v.find_category_by_name(name) {
+    fn category(&mut self, person: u64, name: &str, kind: Option<CategoryKind>) -> u64 {
+        if let Some(id) = self.v.find_category_by_name(person, name) {
             return id;
         }
         let id = self.v.alloc_id();
-        let color = (self.v.categories.len() as u8) % PALETTE_SIZE;
+        let color = random_color(self.v.categories_of(person).map(|c| c.color));
         self.v.categories.push(Category {
             id,
+            person_id: person,
             name: name.trim().to_string(),
             color,
             kind: kind.unwrap_or(CategoryKind::Individual),
@@ -287,11 +288,11 @@ impl Importer<'_> {
         id
     }
 
-    fn default_category(&mut self) -> u64 {
-        if let Some(c) = self.v.categories.iter().find(|c| c.kind == CategoryKind::Individual) {
+    fn default_category(&mut self, person: u64) -> u64 {
+        if let Some(c) = self.v.categories_of(person).find(|c| c.kind == CategoryKind::Individual) {
             return c.id;
         }
-        self.category("Разное", Some(CategoryKind::Individual))
+        self.category(person, PLAIN_CATEGORY, Some(CategoryKind::Individual))
     }
 
     /// Привязывает пароль к версии общего пароля: по номеру версии или по совпадению.
@@ -364,7 +365,7 @@ pub fn import(v: &mut Vault, path: &Path, default_person: u64, now: &str) -> Res
                         continue;
                     }
                     let person = imp.person(&get(pc), default_person);
-                    let cat = imp.category(&get(cc), Some(CategoryKind::Shared));
+                    let cat = imp.category(person, &get(cc), Some(CategoryKind::Shared));
                     if !imp.v.is_shared_category(cat) {
                         continue;
                     }
@@ -405,7 +406,7 @@ pub fn import(v: &mut Vault, path: &Path, default_person: u64, now: &str) -> Res
             Some(CategoryKind::Individual)
         };
         let cat_name = get(Col::Category);
-        let cat = if cat_name.is_empty() { imp.default_category() } else { imp.category(&cat_name, kind) };
+        let cat = if cat_name.is_empty() { imp.default_category(person) } else { imp.category(person, &cat_name, kind) };
         let login = get(Col::Login);
         let password = get(Col::Password);
         let keys = parse_keys(&get(Col::Keys));
@@ -459,10 +460,12 @@ pub fn import(v: &mut Vault, path: &Path, default_person: u64, now: &str) -> Res
             .chain(split_codes(&get(Col::UsedCodes)).into_iter().map(|code| BackupCode { code, used: true }))
             .collect();
         account.split_bind();
+        account.color = Some(random_color(imp.v.used_colors(person)));
         account.id = imp.v.alloc_id();
         imp.v.accounts.push(account);
         imp.report.added += 1;
     }
+    imp.v.fill_empty_people();
     Ok(imp.report)
 }
 
@@ -539,7 +542,7 @@ mod tests {
         let me = v.people[0].id;
         let report = import(&mut v, &path, me, "2026-12-11T10:00:00+03:00").unwrap();
         assert_eq!(report.added, 4);
-        let trusted = v.find_category_by_name("Доверенные").unwrap();
+        let trusted = v.find_category_by_name(me, "Доверенные").unwrap();
         // два разных пароля в категории с общим паролем дали две версии
         assert_eq!(v.latest_version(me, trusted), Some(2));
         let ozon = v.accounts.iter().find(|a| a.service == "Ozon").unwrap();

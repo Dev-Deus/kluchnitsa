@@ -44,10 +44,12 @@ export global Theme {
     out property <color> field: Theme.m(#15171C, #F7F7F4);
     out property <color> good-bg: Theme.m(#14322A, #E3F5EC);
 
-    // 12 цветов для профилей, категорий и аккаунтов. Порядок тот же, что в src\view.rs.
+    // 24 цвета для профилей, категорий и аккаунтов. Порядок тот же, что в src\view.rs.
     out property <[color]> pal-fg: Theme.k > 0.5
-        ? [#6FD9C4, #C1B3FF, #9DB4FF, #F5BE6A, #F59AC0, #C9CCD2, #8FD989, #FF9B94, #FFAD7A, #7FD3F5, #E3D96B, #E29BF2]
-        : [#0B6B5D, #5A3DC8, #2448C9, #8A4F00, #B0306A, #44474E, #2F7A28, #B3332B, #A84A12, #0F6A94, #7A6B00, #8E2FA6];
+        ? [#6FD9C4, #C1B3FF, #9DB4FF, #F5BE6A, #F59AC0, #C9CCD2, #8FD989, #FF9B94, #FFAD7A, #7FD3F5, #E3D96B, #E29BF2,
+           #C0E070, #5FE0A0, #5FDDE8, #8F8BFF, #FF7F98, #D9B08C, #B9B77A, #9FB6C8, #D48AB8, #6FA8FF, #E07A7A, #F0F1F3]
+        : [#0B6B5D, #5A3DC8, #2448C9, #8A4F00, #B0306A, #44474E, #2F7A28, #B3332B, #A84A12, #0F6A94, #7A6B00, #8E2FA6,
+           #4F6B00, #0A7048, #0B6874, #4239C4, #C21F4E, #7A4B22, #5F5C1A, #3B5A70, #7E2F62, #0B57D0, #8C1D2B, #1B1D22];
     out property <string> mono: "Consolas";
 }
 

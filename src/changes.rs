@@ -4,9 +4,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::model::{Account, Category, CategoryKind, Vault};
-use crate::view::PALETTE_SIZE;
+use crate::view::random_color;
 
-/// Категория новой записи: уже есть в базе или появится вместе с записью.
+/// Категория новой записи: уже есть в профиле или появится вместе с записью.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
     Existing(u64),
@@ -14,30 +14,30 @@ pub enum Place {
 }
 
 impl Place {
-    fn id(&self, v: &Vault) -> Option<u64> {
+    fn id(&self, v: &Vault, person: u64) -> Option<u64> {
         match self {
-            Place::Existing(id) => v.category(*id).map(|c| c.id),
+            Place::Existing(id) => v.category(*id).filter(|c| c.person_id == person).map(|c| c.id),
             // пока карточка ждала, категорию могли создать вручную
-            Place::New(name) => v.find_category_by_name(name),
+            Place::New(name) => v.find_category_by_name(person, name),
         }
     }
 
-    fn title(&self, v: &Vault) -> String {
-        match (self.id(v).and_then(|id| v.category(id)), self) {
+    fn title(&self, v: &Vault, person: u64) -> String {
+        match (self.id(v, person).and_then(|id| v.category(id)), self) {
             (Some(c), _) => c.name.clone(),
             (None, Place::New(name)) => format!("{name} (новая, появится вместе с записью)"),
             (None, Place::Existing(_)) => String::new(),
         }
     }
 
-    fn resolve(&self, v: &mut Vault) -> Result<u64> {
-        if let Some(id) = self.id(v) {
+    fn resolve(&self, v: &mut Vault, person: u64) -> Result<u64> {
+        if let Some(id) = self.id(v, person) {
             return Ok(id);
         }
         let Place::New(name) = self else { bail!("такой категории уже нет") };
         let id = v.alloc_id();
-        let color = (v.categories.len() % PALETTE_SIZE as usize) as u8;
-        v.categories.push(Category { id, name: name.clone(), color, kind: CategoryKind::Individual });
+        let color = random_color(v.categories_of(person).map(|c| c.color));
+        v.categories.push(Category { id, person_id: person, name: name.clone(), color, kind: CategoryKind::Individual });
         Ok(id)
     }
 }
@@ -214,8 +214,8 @@ impl Change {
             }
             Change::AddAccount { person, category, service, url, login, password, phone, email, note } => {
                 let who = v.person(*person).map(|p| p.name.clone()).unwrap_or_default();
-                let cat = category.title(v);
-                let category = category.id(v).unwrap_or(0);
+                let cat = category.title(v, *person);
+                let category = category.id(v, *person).unwrap_or(0);
                 let shared = v.is_shared_category(category);
                 let mut rows = vec![format!("Сервис: {service}"), format!("Чей: {who}"), format!("Категория: {cat}")];
                 if !url.is_empty() {
@@ -247,7 +247,7 @@ impl Change {
             }
             Change::AddKeys { person, category, service, login, keys, note } => {
                 let who = v.person(*person).map(|p| p.name.clone()).unwrap_or_default();
-                let mut rows = vec![format!("Название: {service}"), format!("Чей: {who}"), format!("Категория: {}", category.title(v))];
+                let mut rows = vec![format!("Название: {service}"), format!("Чей: {who}"), format!("Категория: {}", category.title(v, *person))];
                 if !login.is_empty() {
                     rows.push(format!("Описание: {login}"));
                 }
@@ -346,7 +346,7 @@ impl Change {
                 if v.accounts.iter().any(|a| a.person_id == *person && !a.is_key() && same(&a.service, service) && same(&a.login, login)) {
                     bail!("запись «{service}» с таким логином уже есть");
                 }
-                let category = &category.resolve(v)?;
+                let category = &category.resolve(v, *person)?;
                 let shared = v.is_shared_category(*category);
                 let mut version = None;
                 if shared {
@@ -372,6 +372,7 @@ impl Change {
                     created: now.to_string(),
                     updated: now.to_string(),
                     password_changed: now.to_string(),
+                    color: Some(random_color(v.used_colors(*person))),
                     ..Default::default()
                 });
                 Ok(format!("Аккаунт «{service}» добавлен"))
@@ -386,7 +387,7 @@ impl Change {
                 if let Some(a) = v.accounts.iter().find(|a| a.person_id == *person && keys.iter().all(|k| a.keys.contains(k))) {
                     bail!("эти ключи уже есть в записи «{}»", a.service);
                 }
-                let category_id = category.resolve(v)?;
+                let category_id = category.resolve(v, *person)?;
                 let id = v.alloc_id();
                 v.accounts.push(Account {
                     id,
@@ -398,6 +399,7 @@ impl Change {
                     note: note.clone(),
                     created: now.to_string(),
                     updated: now.to_string(),
+                    color: Some(random_color(v.used_colors(*person))),
                     ..Default::default()
                 });
                 Ok(if keys.len() == 1 { format!("Ключ «{service}» добавлен") } else { format!("Ключи «{service}» добавлены: {}", keys.len()) })
@@ -474,7 +476,7 @@ mod tests {
     fn add_account_uses_shared_password() {
         let mut v = demo::vault();
         let me = v.people[0].id;
-        let untrusted = v.find_category_by_name("Недоверенные").unwrap();
+        let untrusted = v.find_category_by_name(me, "Недоверенные").unwrap();
         let c = Change::AddAccount {
             person: me,
             category: Place::Existing(untrusted),
@@ -526,7 +528,7 @@ mod tests {
         let mut v = demo::vault();
         let c = Change::AddAccount {
             person: v.people[0].id,
-            category: Place::Existing(v.find_category_by_name("Уникальные").unwrap()),
+            category: Place::Existing(v.find_category_by_name(v.people[0].id, "Уникальные").unwrap()),
             service: "Вход по СМС".into(),
             url: String::new(),
             login: "+7 900 000-12-12".into(),

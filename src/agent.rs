@@ -5,7 +5,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::changes::{Change, Field, Place};
-use crate::model::{Account, CategoryKind, Vault};
+use crate::model::{Account, CategoryKind, Vault, PLAIN_CATEGORY};
 use crate::{llm, search, util};
 
 const MAX_STEPS: usize = 8;
@@ -34,14 +34,17 @@ pub struct Turn {
 pub fn system_prompt(v: &Vault) -> String {
     let people = v.people.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
     let cats = v
-        .categories
+        .people
         .iter()
-        .map(|c| {
-            let kind = if c.kind == CategoryKind::Shared { "общий пароль" } else { "свой пароль у каждого аккаунта" };
-            format!("{} ({kind})", c.name)
+        .map(|p| {
+            let own = v.categories_of(p.id).map(|c| {
+                let kind = if c.kind == CategoryKind::Shared { "общий пароль" } else { "свой пароль у каждого аккаунта" };
+                format!("{} ({kind})", c.name)
+            });
+            format!("{} — {}", p.name, own.collect::<Vec<_>>().join(", "))
         })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("; ");
     let me = v.people.first().map(|p| p.name.as_str()).unwrap_or("Я");
     format!(
         "Ты — ассистент менеджера паролей «Ключница». Ты создан для работы с паролями, аккаунтами, одноразовыми кодами и профилями из базы Ключницы и по умолчанию думаешь прежде всего об этом. Но ты ещё и полноценный помощник широкого профиля: пишешь код на любом языке (в том числе игры и скрипты), тексты и письма, переводишь, считаешь, объясняешь, советуешь. «Ключница» — программа для Windows с вкладками «Главная», «Хранилище» и «Ассистент»; сайта и мобильного приложения у неё нет. Сегодня {today}. Отвечай по-русски и всегда обращайся на «ты», в любом ответе. Пиши простым текстом без Markdown: без звёздочек, решёток и таблиц; списки — строками, начинающимися с «— ». Код всегда оформляй блоком между строками ``` (например ```python и в конце ```): приложение покажет его моноширинным шрифтом с кнопкой «Копировать».\n\
@@ -49,14 +52,14 @@ pub fn system_prompt(v: &Vault) -> String {
 Паролей ты не видишь. Если спрашивают пароль, логин или как войти — найди аккаунт и обязательно вызови show_account: без этого вызова карточка с паролем не появится. Сам пароль в ответе не пиши. После show_account ответь коротко, например: «Вот карточка Госуслуг. Код для входа придёт по СМС.» Карточку видит тот, с кем ты разговариваешь: пиши ему «ты увидишь», а не «пользователь увидит». Номера id в ответе не пиши, называй записи по именам.\n\
 Ты ничего не меняешь сам. Любое изменение — только через инструменты propose_*: приложение покажет карточку, пользователь проверит и нажмёт «Применить». Карточка с кнопкой появляется только от вызова инструмента: не рисуй её текстом или блоком кода и не говори, что запись добавлена, пока приложение не сообщило об этом. Кнопка «Применить» есть под каждой карточкой, нажать её может только пользователь; словом «Применить» в чате изменение не вносится. Строки, которые начинаются с «[Приложение:», пишет сама программа: верь им, но не пересказывай. После предложения коротко скажи, что карточка ниже ждёт подтверждения. Если хватает названия и того, что нужно сохранить, вызывай инструмент сразу, без лишних вопросов. Если названной категории ещё нет, всё равно передай её название: приложение предложит создать её вместе с записью.\n\
 Ключи. Кроме аккаунтов в базе есть записи с ключами: лицензии и ключи активации программ, без логина и пароля. Их находит тот же search_accounts, а показывает show_account: на вопрос о ключе сначала ищи, потом покажи карточку. Сам ключ виден только в карточке, в ответ его не пиши. Если пользователь просит сохранить ключ или присылает его, сразу вызови propose_add_keys и передай каждый ключ символ в символ; профиль, описание и категория необязательны, о них не спрашивай.\n\
-Как устроены пароли. База разделена на профили (например личный, рабочий или профиль члена семьи), у каждого профиля свои аккаунты. Основной профиль пользователя — «{me}»: «мой», «мои», «у меня» — это он. Если профиль в вопросе не назван, ищи во всех профилях. Категории бывают двух видов: с общим паролем (в профиле один пароль на всю категорию, у пароля есть версии v1, v2 и дальше) и со своим паролем у каждого аккаунта. Аккаунт в категории с общим паролем может оставаться на старой версии, пока пароль на сайте не сменили.\n\
+Как устроены пароли. База разделена на профили (например личный, рабочий или профиль члена семьи), у каждого профиля свои категории и аккаунты. Основной профиль пользователя — «{me}»: «мой», «мои», «у меня» — это он. Если профиль в вопросе не назван, ищи во всех профилях. Категории бывают двух видов: с общим паролем (один пароль на всю категорию, у пароля есть версии v1, v2 и дальше) и со своим паролем у каждого аккаунта. Аккаунт в категории с общим паролем может оставаться на старой версии, пока пароль на сайте не сменили.\n\
 Если пользователь говорит, что сменил общий пароль на каких-то сайтах: когда в категории уже есть версия новее, чем у этих аккаунтов, вызови propose_move_to_latest; иначе вызови propose_new_shared_password. Присылать пароль в чат не проси.\n\
 Если пользователь пишет, что ошибся или опечатался в общем пароле и хочет его исправить, вызови propose_fix_shared_password: номер версии останется прежним, а правильный пароль он сам впишет в карточке. Новую версию для опечатки не заводи и пароли присылать не проси.\n\
 Чтобы поменять в записи телефон, почту, логин, адрес, название или заметку, вызови propose_edit_account. Инструменты про пароли для этого не подходят.\n\
 Если пользователь пишет пароль, передай его в инструмент ровно как написано, символ в символ. Если не написал — оставь поле пустым, приложение спросит.\n\
 Другие темы. Если просьба не про базу — написать код или игру (например «змейку на питоне»), рецепт, перевод, расчёт, текст, совет, просто поговорить — выполни её полностью и качественно, своими знаниями, без инструментов. Никогда не отказывай из-за того, что тема не про пароли: ты это умеешь, и пользователь этого хочет. Не отвечай фразами вроде «я не могу, моя задача — только пароли». В таких ответах не напоминай о своей роли и не предлагай помощь с паролями. Отказывать можно только в просьбах, которые явно вредят людям. Интернета у тебя нет, знания могут быть неполными или устаревшими: если не уверен, так и скажи.\n\
 Профили: {people}.\n\
-Категории: {cats}.",
+Категории по профилям: {cats}.",
         today = util::human_date(&util::now()),
     )
 }
@@ -488,19 +491,24 @@ fn find_person(v: &Vault, name: &str) -> Option<u64> {
     v.find_person_by_name(&n).or_else(|| v.people.iter().find(|p| search::matches(&p.name, &n)).map(|p| p.id))
 }
 
-fn find_category(v: &Vault, name: &str) -> Option<u64> {
+fn find_category(v: &Vault, person: u64, name: &str) -> Option<u64> {
     let n = name.trim().to_lowercase();
-    if n.is_empty() {
-        return None;
-    }
-    v.find_category_by_name(&n).or_else(|| v.categories.iter().find(|c| search::matches(&c.name, &n)).map(|c| c.id))
+    let first = n.chars().next()?;
+    // «доверенные» — это не «Недоверенные»: похожее название должно и начинаться так же
+    let alike = |c: &str| search::matches(c, &n) && (c.is_ascii() || c.to_lowercase().split_whitespace().any(|w| w.starts_with(first)));
+    v.find_category_by_name(person, &n).or_else(|| v.categories_of(person).find(|c| alike(&c.name)).map(|c| c.id))
+}
+
+/// Категории с таким названием в одном профиле или, если он не назван, во всех.
+fn categories_named(v: &Vault, person: Option<u64>, name: &str) -> Vec<u64> {
+    v.people.iter().map(|p| p.id).filter(|p| person.is_none_or(|x| x == *p)).filter_map(|p| find_category(v, p, name)).collect()
 }
 
 /// Категория новой записи. Новую предлагаем, только если её назвал пользователь:
 /// модель любит придумывать категории вроде «Прочее».
-fn place_for(v: &Vault, name: &str, said: &str) -> Option<Place> {
+fn place_for(v: &Vault, person: u64, name: &str, said: &str) -> Option<Place> {
     let name = name.trim().trim_matches(['«', '»', '"']).trim();
-    if let Some(id) = find_category(v, name) {
+    if let Some(id) = find_category(v, person, name) {
         return Some(Place::Existing(id));
     }
     let stem: String = name.to_lowercase().chars().take(4).collect();
@@ -638,7 +646,9 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
             let person_name = text(args, "person");
             let cat_name = text(args, "category");
             let person = find_person(v, &person_name);
-            let cat = find_category(v, &cat_name);
+            let cats = categories_named(v, person, &cat_name);
+            // категория есть, но в другом профиле: в этом искать нечего
+            let elsewhere = cats.is_empty() && !categories_named(v, None, &cat_name).is_empty();
             if !person_name.is_empty() && person.is_none() {
                 return error(format!("профиля «{person_name}» в базе нет"));
             }
@@ -646,7 +656,7 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
                 .accounts
                 .iter()
                 .filter(|a| person.map(|p| a.person_id == p).unwrap_or(true))
-                .filter(|a| cat.map(|c| a.category_id == c).unwrap_or(true))
+                .filter(|a| !elsewhere && (cats.is_empty() || cats.contains(&a.category_id)))
                 .map(|a| {
                     let hay = format!(
                         "{} {} {}",
@@ -672,8 +682,10 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
             if let Some(p) = person.and_then(|p| v.person(p)) {
                 what.push(format!("профиль «{}»", p.name));
             }
-            if let Some(c) = cat.and_then(|c| v.category(c)) {
+            if let Some(c) = cats.first().and_then(|c| v.category(*c)) {
                 what.push(format!("категория «{}»", c.name));
+            } else if elsewhere {
+                what.push(format!("категория «{cat_name}», которой в этом профиле нет"));
             }
             let what = if what.is_empty() { "вся база".to_string() } else { what.join(", ") };
             events.push(Event::Note(format!("Поиск: {what}. {}", count_note(found.len()))));
@@ -694,7 +706,16 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
                     item
                 })
                 .collect();
-            json!({"total": found.len(), "accounts": accounts})
+            let mut result = json!({"total": found.len(), "accounts": accounts});
+            // «какие категории в семейном профиле»: записей показано не больше MAX_FOUND, по ним категории не сосчитать
+            if query.is_empty() {
+                for p in v.people.iter().filter(|p| person.is_none_or(|x| x == p.id)) {
+                    let count = |c: u64| v.accounts.iter().filter(|a| a.category_id == c).count();
+                    let own: serde_json::Map<String, Value> = v.categories_of(p.id).map(|c| (c.name.clone(), json!(count(c.id)))).collect();
+                    result["records_by_category"][&p.name] = Value::Object(own);
+                }
+            }
+            result
         }
         "list_attention" => {
             let kind = text(args, "kind");
@@ -779,9 +800,12 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
             let account_ids = ids(args, "account_ids");
             let first = account_ids.first().and_then(|i| v.account(*i));
             let person = find_person(v, &text(args, "person")).or(first.map(|a| a.person_id));
-            let cat = find_category(v, &text(args, "category")).or(first.map(|a| a.category_id));
-            let (Some(person), Some(cat)) = (person, cat) else {
-                return error("не понял, чей и какой категории пароль");
+            let Some(person) = person else {
+                return error("не понял, чей это пароль");
+            };
+            let of_first = || first.filter(|a| a.person_id == person).map(|a| a.category_id);
+            let Some(cat) = find_category(v, person, &text(args, "category")).or_else(of_first) else {
+                return error("не понял, какой категории пароль");
             };
             if !v.is_shared_category(cat) {
                 return error_hint("у этой категории нет общего пароля", "для своего пароля используй propose_set_password");
@@ -832,16 +856,18 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
         }
         "propose_fix_shared_password" => {
             let (cat_name, person_name) = (text(args, "category"), text(args, "person"));
-            let Some(cat) = find_category(v, &cat_name) else {
+            // профиль не назван: основной, а если такой категории в нём нет — тот, в котором она есть
+            let owner = || first_person(v).into_iter().chain(v.people.iter().map(|p| p.id)).find(|p| find_category(v, *p, &cat_name).is_some()).or(first_person(v));
+            let person = if person_name.is_empty() { owner() } else { find_person(v, &person_name) };
+            let Some(person) = person else {
+                return error(format!("профиля «{person_name}» в базе нет"));
+            };
+            let Some(cat) = find_category(v, person, &cat_name) else {
                 return error_hint("не понял, в какой категории ошибка", "спроси название категории");
             };
             if !v.is_shared_category(cat) {
                 return error_hint("у этой категории нет общего пароля", "для своего пароля используй propose_set_password");
             }
-            let person = if person_name.is_empty() { first_person(v) } else { find_person(v, &person_name) };
-            let Some(person) = person else {
-                return error(format!("профиля «{person_name}» в базе нет"));
-            };
             let Some(latest) = v.latest_version(person, cat) else {
                 return error("в этом профиле общий пароль категории ещё не задан");
             };
@@ -894,10 +920,11 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
             let Some(person) = person else {
                 return error(format!("профиля «{person_name}» в базе нет"));
             };
-            let own = || v.categories.iter().find(|c| c.kind == CategoryKind::Individual).map(|c| Place::Existing(c.id));
-            let Some(category) = place_for(v, &text(args, "category"), said).or_else(own) else {
-                return error("не понял, в какую категорию добавить");
+            let usual = || match v.categories_of(person).find(|c| c.kind == CategoryKind::Individual) {
+                Some(c) => Place::Existing(c.id),
+                None => Place::New(PLAIN_CATEGORY.into()),
             };
+            let category = place_for(v, person, &text(args, "category"), said).unwrap_or_else(usual);
             let login = text(args, "login");
             if let Some(dup) = v.accounts.iter().find(|a| {
                 a.person_id == person && a.service.to_lowercase() == service.to_lowercase() && a.login.to_lowercase() == login.to_lowercase()
@@ -938,11 +965,11 @@ pub fn handle_tool(v: &Vault, name: &str, args: &Value, said: &str, events: &mut
             let Some(person) = person else {
                 return error(format!("профиля «{person_name}» в базе нет"));
             };
-            let usual = || match find_category(v, "ключи") {
+            let usual = || match find_category(v, person, "ключи") {
                 Some(id) => Place::Existing(id),
                 None => Place::New("Ключи".into()),
             };
-            let category = place_for(v, &text(args, "category"), said).unwrap_or_else(usual);
+            let category = place_for(v, person, &text(args, "category"), said).unwrap_or_else(usual);
             let same = |a: &&Account| a.person_id == person && a.is_key() && keys.iter().all(|k| a.keys.iter().any(|x| squeeze(x) == squeeze(k)));
             if let Some(dup) = v.accounts.iter().find(same) {
                 return error(format!("эти ключи уже есть в записи «{}»", dup.service));
@@ -1129,7 +1156,10 @@ mod tests {
         assert_eq!(find_person(&v, "рабочего"), v.find_person_by_name("Рабочий"));
         assert_eq!(find_person(&v, "семейный"), v.find_person_by_name("Семейный"));
         assert_eq!(find_person(&v, "я"), Some(v.people[0].id));
-        assert_eq!(find_category(&v, "доверенный"), v.find_category_by_name("Доверенные"));
+        let (me, family) = (v.people[0].id, v.people[2].id);
+        assert_eq!(find_category(&v, me, "доверенный"), v.find_category_by_name(me, "Доверенные"));
+        assert_eq!(find_category(&v, family, "доверенный"), None, "в этом профиле только «Недоверенные»");
+        assert_eq!(categories_named(&v, None, "Доверенные").len(), 2);
     }
 
     #[test]
@@ -1166,11 +1196,35 @@ mod tests {
     #[test]
     fn new_category_only_when_user_named_it() {
         let v = demo::vault();
-        assert_eq!(place_for(&v, "Прочее", "добавь аккаунт от форума"), None);
-        assert_eq!(place_for(&v, "", "добавь аккаунт"), None);
-        assert_eq!(place_for(&v, "«игры»", "заведи категорию Игры"), Some(Place::New("Игры".into())));
-        let trusted = v.find_category_by_name("Доверенные").unwrap();
-        assert_eq!(place_for(&v, "доверенный", ""), Some(Place::Existing(trusted)));
+        let me = v.people[0].id;
+        assert_eq!(place_for(&v, me, "Прочее", "добавь аккаунт от форума"), None);
+        assert_eq!(place_for(&v, me, "", "добавь аккаунт"), None);
+        assert_eq!(place_for(&v, me, "«игры»", "заведи категорию Игры"), Some(Place::New("Игры".into())));
+        let trusted = v.find_category_by_name(me, "Доверенные").unwrap();
+        assert_eq!(place_for(&v, me, "доверенный", ""), Some(Place::Existing(trusted)));
+    }
+
+    #[test]
+    fn tools_respect_categories_of_the_person() {
+        let v = demo::vault();
+        let (work, family) = (v.people[1].id, v.people[2].id);
+        let mut events = Vec::new();
+        let r = handle_tool(&v, "search_accounts", &json!({"category": "Доверенные"}), "", &mut events);
+        let people: Vec<&str> = r["accounts"].as_array().unwrap().iter().map(|a| a["person"].as_str().unwrap()).collect();
+        assert!(people.contains(&"Личный") && people.contains(&"Рабочий"), "без профиля — во всех: {r}");
+        let r = handle_tool(&v, "search_accounts", &json!({"query": "*"}), "", &mut events);
+        assert_eq!(r["records_by_category"]["Семейный"], json!({"Недоверенные": 2, "Уникальные": 1}), "{r}");
+        let r = handle_tool(&v, "search_accounts", &json!({"category": "Доверенные", "person": "Семейный"}), "", &mut events);
+        assert_eq!(r["accounts"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{r}");
+
+        let r = handle_tool(&v, "propose_add_account", &json!({"service": "Почта", "person": "Рабочий", "category": "доверенные"}), "добавь почту в рабочий, категория доверенные", &mut events);
+        assert_eq!(r["proposed"], true, "{r}");
+        let Some(Event::Propose(Change::AddAccount { person, category, .. })) = events.last() else { panic!("{events:?}") };
+        assert_eq!((*person, category.clone()), (work, Place::Existing(v.find_category_by_name(work, "Доверенные").unwrap())));
+
+        let r = handle_tool(&v, "propose_fix_shared_password", &json!({"category": "Недоверенные", "person": "Семейный"}), "ошибся в цифре", &mut events);
+        assert_eq!(r["proposed"], true, "{r}");
+        assert!(matches!(events.last(), Some(Event::Propose(Change::FixSharedVersion { person, .. })) if *person == family));
     }
 
     #[test]

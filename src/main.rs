@@ -336,6 +336,31 @@ fn strings(items: Vec<String>) -> ModelRc<SharedString> {
 /// Вид записи в форме: 0 — аккаунт, 1 — ключ.
 const FORM_KEY: i32 = 1;
 
+/// Значение палитры вместо номера цвета: подобрать случайный. `-1` у записи — цвет её категории.
+const COLOR_RANDOM: i32 = -2;
+
+fn chosen_color(value: i32, used: impl IntoIterator<Item = u8>) -> u8 {
+    if value < 0 { view::random_color(used) } else { value.min(view::PALETTE_SIZE as i32 - 1) as u8 }
+}
+
+/// Категории выбранного в форме профиля. Выбранной остаётся `cat`, а если это категория другого
+/// профиля — одноимённая, первая того же вида или просто первая.
+fn form_categories(s: &mut App, ui: &AppWindow, person: u64, cat: u64) {
+    let v = &s.vault;
+    let same = v.category(cat).and_then(|c| {
+        if c.person_id == person {
+            return Some(c.id);
+        }
+        v.find_category_by_name(person, &c.name).or_else(|| v.categories_of(person).find(|x| x.kind == c.kind).map(|x| x.id))
+    });
+    let ids: Vec<u64> = v.categories_of(person).map(|c| c.id).collect();
+    let names = strings(v.categories_of(person).map(|c| c.name.clone()).collect());
+    let index = same.and_then(|id| ids.iter().position(|x| *x == id)).unwrap_or(0);
+    s.form_categories = ids;
+    ui.set_form_categories(names);
+    ui.set_form_category_index(index as i32);
+}
+
 /// Подсказка в форме аккаунта про общий пароль выбранной категории.
 fn form_recalc(s: &App, ui: &AppWindow) {
     if ui.get_form_kind() == FORM_KEY {
@@ -457,23 +482,17 @@ fn fix_shared(s: &mut App, ui: &AppWindow, password: &str) -> Result<()> {
 }
 
 fn open_form(s: &mut App, ui: &AppWindow, edit: Option<u64>) {
+    s.form_people = s.vault.people.iter().map(|p| p.id).collect();
+    ui.set_form_people(strings(s.vault.people.iter().map(|p| p.name.clone()).collect()));
     let v = &s.vault;
-    s.form_people = v.people.iter().map(|p| p.id).collect();
-    s.form_categories = v.categories.iter().map(|c| c.id).collect();
-    ui.set_form_people(strings(v.people.iter().map(|p| p.name.clone()).collect()));
-    ui.set_form_categories(strings(v.categories.iter().map(|c| c.name.clone()).collect()));
     let existing = edit.and_then(|id| v.account(id)).cloned();
     s.form_edit = existing.as_ref().map(|a| a.id);
     let (person, cat) = match &existing {
         Some(a) => (a.person_id, a.category_id),
-        None => {
-            let cat = if s.category != 0 { s.category } else { v.categories.first().map(|c| c.id).unwrap_or(0) };
-            (s.person, cat)
-        }
+        None => (s.person, s.category),
     };
-    let idx = |list: &Vec<u64>, id: u64| list.iter().position(|x| *x == id).unwrap_or(0) as i32;
-    ui.set_form_person_index(idx(&s.form_people, person));
-    ui.set_form_category_index(idx(&s.form_categories, cat));
+    ui.set_form_person_index(s.form_people.iter().position(|x| *x == person).unwrap_or(0) as i32);
+    form_categories(s, ui, person, cat);
     let a = existing.unwrap_or_default();
     ui.set_form_edit(s.form_edit.is_some());
     ui.set_form_kind(if a.is_key() { FORM_KEY } else { 0 });
@@ -486,7 +505,7 @@ fn open_form(s: &mut App, ui: &AppWindow, edit: Option<u64>) {
     ui.set_form_email(a.email.into());
     ui.set_form_has_bind(!a.bind.is_empty());
     ui.set_form_bind(a.bind.into());
-    ui.set_form_color(a.color.map(|c| c as i32).unwrap_or(-1));
+    ui.set_form_color(a.color.map(|c| c as i32).unwrap_or(if s.form_edit.is_some() { -1 } else { COLOR_RANDOM }));
     ui.set_form_note(a.note.into());
     ui.set_dialog_error(SharedString::new());
     form_recalc(s, ui);
@@ -537,6 +556,7 @@ fn save_form(s: &mut App, ui: &AppWindow) -> Result<()> {
         }
     }
 
+    let color = Some(ui.get_form_color()).filter(|c| *c != -1).map(|c| chosen_color(c, s.vault.used_colors(person)));
     let fill = |a: &mut Account| {
         a.person_id = person;
         a.category_id = cat;
@@ -553,7 +573,7 @@ fn save_form(s: &mut App, ui: &AppWindow) -> Result<()> {
         a.email = ui.get_form_email().trim().to_string();
         a.bind = ui.get_form_bind().trim().to_string();
         a.note = util::plain_lines(&ui.get_form_note());
-        a.color = Some(ui.get_form_color()).filter(|c| *c >= 0).map(|c| c.min(view::PALETTE_SIZE as i32 - 1) as u8);
+        a.color = color;
         a.updated = now.clone();
     };
     let id = match s.form_edit {
@@ -784,14 +804,21 @@ fn run() -> Result<()> {
         open_form(s, &u, Some(id));
     });
     on!(ui, app, on_form_selection_changed, |s, u| {
+        let person = s.form_people.get(u.get_form_person_index().max(0) as usize).copied().unwrap_or(0);
+        let cat = s.form_categories.get(u.get_form_category_index().max(0) as usize).copied().unwrap_or(0);
+        // выбрали другой профиль: у него свои категории
+        if s.vault.category(cat).is_none_or(|c| c.person_id != person) {
+            form_categories(s, &u, person, cat);
+        }
         form_recalc(s, &u);
     });
     on!(ui, app, on_form_kind_changed, |s, u| {
         // новый ключ удобнее сразу положить к остальным ключам
         if u.get_form_kind() == FORM_KEY && s.category == 0 {
             let v = &s.vault;
-            let own = || v.categories.iter().find(|c| c.kind == CategoryKind::Individual).map(|c| c.id);
-            if let Some(i) = v.find_category_by_name("Ключи").or_else(own).and_then(|id| s.form_categories.iter().position(|c| *c == id)) {
+            let person = s.form_people.get(u.get_form_person_index().max(0) as usize).copied().unwrap_or(0);
+            let own = || v.categories_of(person).find(|c| c.kind == CategoryKind::Individual).map(|c| c.id);
+            if let Some(i) = v.find_category_by_name(person, "Ключи").or_else(own).and_then(|id| s.form_categories.iter().position(|c| *c == id)) {
                 u.set_form_category_index(i as i32);
             }
         }
@@ -866,7 +893,7 @@ fn run() -> Result<()> {
         s.person_edit = None;
         u.set_person_edit(false);
         u.set_person_name(SharedString::new());
-        u.set_person_color((s.vault.people.len() % view::PALETTE_SIZE as usize) as i32);
+        u.set_person_color(COLOR_RANDOM);
         u.set_dialog_error(SharedString::new());
         u.set_dialog(2);
     });
@@ -889,7 +916,8 @@ fn run() -> Result<()> {
             u.set_dialog_error("Профиль с таким названием уже есть".into());
             return Ok(());
         }
-        let color = u.get_person_color().clamp(0, view::PALETTE_SIZE as i32 - 1) as u8;
+        let others = s.vault.people.iter().filter(|p| Some(p.id) != s.person_edit).map(|p| p.color);
+        let color = chosen_color(u.get_person_color(), others);
         if let Some(id) = s.person_edit {
             let p = s.vault.people.iter_mut().find(|p| p.id == id).context("профиль уже удалён")?;
             p.name = name.clone();
@@ -901,6 +929,7 @@ fn run() -> Result<()> {
         }
         let id = s.vault.alloc_id();
         s.vault.people.push(Person { id, name: name.clone(), color });
+        s.vault.fill_empty_people();
         s.save()?;
         s.person = id;
         s.category = 0;
@@ -929,7 +958,8 @@ fn run() -> Result<()> {
         u.set_category_edit(false);
         u.set_category_name(SharedString::new());
         u.set_category_shared(true);
-        u.set_category_color((s.vault.categories.len() % view::PALETTE_SIZE as usize) as i32);
+        u.set_category_color(COLOR_RANDOM);
+        u.set_category_owner(s.vault.person(s.person).map(|p| p.name.clone()).unwrap_or_default().into());
         u.set_dialog_error(SharedString::new());
         u.set_dialog(3);
     });
@@ -940,8 +970,9 @@ fn run() -> Result<()> {
         u.set_category_shared(c.kind == CategoryKind::Shared);
         let kind = if c.kind == CategoryKind::Shared { "общий пароль на всю категорию" } else { "свой пароль у каждого аккаунта" };
         u.set_category_kind_note(format!("Пароли в этой категории: {kind}. Вид категории после создания не меняется.").into());
-        u.set_category_place(s.vault.categories.iter().position(|c| c.id == id as u64).unwrap_or(0) as i32);
-        u.set_category_total(s.vault.categories.len() as i32);
+        let person = c.person_id;
+        u.set_category_place(s.vault.categories_of(person).position(|c| c.id == id as u64).unwrap_or(0) as i32);
+        u.set_category_total(s.vault.categories_of(person).count() as i32);
         s.category_edit = Some(id as u64);
         u.set_category_edit(true);
         u.set_dialog_error(SharedString::new());
@@ -957,11 +988,13 @@ fn run() -> Result<()> {
             u.set_dialog_error("«Все» — это полный список. Выбери другое название".into());
             return Ok(());
         }
-        if s.vault.find_category_by_name(&name).is_some_and(|other| Some(other) != s.category_edit) {
-            u.set_dialog_error("Категория с таким названием уже есть".into());
+        let person = s.category_edit.and_then(|id| s.vault.category(id)).map(|c| c.person_id).unwrap_or(s.person);
+        if s.vault.find_category_by_name(person, &name).is_some_and(|other| Some(other) != s.category_edit) {
+            u.set_dialog_error("Категория с таким названием в этом профиле уже есть".into());
             return Ok(());
         }
-        let color = u.get_category_color().clamp(0, view::PALETTE_SIZE as i32 - 1) as u8;
+        let others = s.vault.categories_of(person).filter(|c| Some(c.id) != s.category_edit).map(|c| c.color);
+        let color = chosen_color(u.get_category_color(), others);
         if let Some(id) = s.category_edit {
             let c = s.vault.categories.iter_mut().find(|c| c.id == id).context("категория уже удалена")?;
             c.name = name.clone();
@@ -974,7 +1007,7 @@ fn run() -> Result<()> {
         }
         let id = s.vault.alloc_id();
         let kind = if u.get_category_shared() { CategoryKind::Shared } else { CategoryKind::Individual };
-        s.vault.categories.push(Category { id, name: name.clone(), color, kind });
+        s.vault.categories.push(Category { id, person_id: person, name: name.clone(), color, kind });
         s.save()?;
         s.category = id;
         s.selected = 0;
@@ -991,15 +1024,16 @@ fn run() -> Result<()> {
     });
     on!(ui, app, on_ask_delete_category, |s, u| {
         let id = s.category_edit.context("категория не выбрана")?;
-        if s.vault.categories.len() <= 1 {
-            u.set_dialog_error("Это единственная категория: её удалить нельзя".into());
+        let c = s.vault.category(id).context("категория уже удалена")?;
+        if s.vault.categories_of(c.person_id).count() <= 1 {
+            u.set_dialog_error("Это единственная категория в профиле: её удалить нельзя, но можно переименовать".into());
             return Ok(());
         }
-        let name = s.vault.category(id).map(|c| c.name.clone()).unwrap_or_default();
+        let name = c.name.clone();
         let n = s.vault.accounts.iter().filter(|a| a.category_id == id).count();
         let shared = s.vault.shared.iter().filter(|x| x.category_id == id).count();
-        let what = goes_too(n, shared).map(|x| format!("Вместе с ней во всех профилях исчезнут {x}.")).unwrap_or("Аккаунтов в ней нет.".into());
-        let text = format!("{what} Прошлая версия базы останется в папке «копии».");
+        let what = goes_too(n, shared).map(|x| format!("Вместе с ней исчезнут {x}.")).unwrap_or("Аккаунтов в ней нет.".into());
+        let text = format!("{what} Другие профили не изменятся. Прошлая версия базы останется в папке «копии».");
         ask(s, &u, Confirm::DeleteCategory(id), format!("Удалить категорию «{name}»?"), text);
     });
 
