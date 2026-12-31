@@ -1,0 +1,416 @@
+// Одноразовые коды и QR: загрузка кодов с картинки и перенос кода в аутентификатор.
+
+import { Theme, Screen, Icons, Icon, Btn, Input, Segmented, PickList } from "theme.slint";
+
+// Код из QR и запись, выбранная для него.
+export struct QrRow {
+    title: string,
+    login: string,
+    options: [string],
+    // пометки к вариантам: профиль, «есть другой код»
+    hints: [string],
+    // -1 — запись не выбрана
+    index: int,
+    note: string,
+    warn: bool,
+    // Ключница умеет считать такие коды
+    fits: bool,
+}
+
+export global QrData {
+    in property <[QrRow]> rows;
+    in property <string> stats;
+    in property <string> missing;
+    // сколько кодов изменится в базе
+    in property <int> changes;
+    // картинка читается
+    in property <bool> busy;
+    // низ открытой формы новой записи: окно прокрутится, чтобы она была видна
+    out property <length> form-bottom;
+    public function show-form(bottom: length) {
+        self.form-bottom = bottom;
+    }
+    callback from-file();
+    callback from-clipboard();
+    // Ctrl+V в открытом окне
+    public function paste() {
+        self.from-clipboard();
+    }
+    callback pick(/* row */ int, /* option, -1 — без записи */ int);
+    callback save();
+
+    // новая запись прямо в списке: номер строки, для которой она заводится, или -1
+    in property <int> new-row: -1;
+    in-out property <string> new-service;
+    in-out property <string> new-login;
+    in property <[string]> new-people;
+    in-out property <int> new-person;
+    in property <[string]> new-categories;
+    in-out property <int> new-category;
+    in property <string> new-error;
+    callback open-new(int);
+    callback new-person-changed();
+    callback create-new();
+    callback cancel-new();
+
+    // перенос в аутентификатор
+    in-out property <int> export-tab;
+    in property <image> picture;
+    in property <string> export-key;
+    in property <string> export-name;
+    callback open-export();
+    callback copy-picture();
+    callback save-picture();
+    callback copy-key();
+    callback copy-link();
+}
+
+component Caption inherits Text {
+    color: Theme.sec;
+    font-size: 14px;
+    min-width: 0px;
+    overflow: elide;
+}
+
+component Hint inherits Text {
+    color: Theme.sec;
+    font-size: 14px;
+    wrap: word-wrap;
+}
+
+// Откуда взять QR: файл или снимок экрана из буфера.
+export component QrSource inherits HorizontalLayout {
+    spacing: 8px;
+    Btn {
+        text: QrData.busy ? "Читаю…" : QrData.rows.length > 0 ? "Ещё картинка" : "Выбрать картинку";
+        icon: Icons.upload;
+        enabled: !QrData.busy;
+        h: 40px;
+        clicked => {
+            QrData.from-file();
+        }
+    }
+    Btn {
+        text: "Вставить снимок";
+        icon: Icons.copy;
+        enabled: !QrData.busy;
+        h: 40px;
+        clicked => {
+            QrData.from-clipboard();
+        }
+    }
+}
+
+component Labeled inherits VerticalLayout {
+    in property <string> label;
+    spacing: 6px;
+    horizontal-stretch: 1;
+    preferred-width: 1px;
+    Caption {
+        text: root.label;
+    }
+    @children
+}
+
+component NewRecord inherits Rectangle {
+    background: Theme.field;
+    border-radius: 10px;
+    property <bool> shown;
+    Timer {
+        interval: 20ms;
+        running: !root.shown;
+        triggered => {
+            root.shown = true;
+            QrData.show-form(root.absolute-position.y + root.height);
+        }
+    }
+    VerticalLayout {
+        padding: 14px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            Labeled {
+                label: "Сервис";
+                Input {
+                    init => {
+                        self.focus-field();
+                    }
+                    text <=> QrData.new-service;
+                    accepted => {
+                        QrData.create-new();
+                    }
+                }
+            }
+            Labeled {
+                label: "Логин";
+                Input {
+                    text <=> QrData.new-login;
+                    accepted => {
+                        QrData.create-new();
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Labeled {
+                label: "Профиль";
+                PickList {
+                    label: "Профиль новой записи";
+                    items: QrData.new-people;
+                    current: QrData.new-person;
+                    picked(i) => {
+                        QrData.new-person = i;
+                        QrData.new-person-changed();
+                    }
+                }
+            }
+            Labeled {
+                label: "Категория";
+                PickList {
+                    label: "Категория новой записи";
+                    items: QrData.new-categories;
+                    current: QrData.new-category;
+                    picked(i) => {
+                        QrData.new-category = i;
+                    }
+                }
+            }
+        }
+        if QrData.new-error != "": Text {
+            text: QrData.new-error;
+            color: Theme.danger;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn {
+                text: "Не создавать";
+                clicked => {
+                    QrData.cancel-new();
+                }
+            }
+            Btn {
+                text: "Создать и выбрать";
+                icon: Icons.check;
+                clicked => {
+                    QrData.create-new();
+                }
+            }
+        }
+    }
+}
+
+component QrPick inherits PickList {
+    in property <QrRow> item;
+    in property <int> number;
+    label: "Запись для кода " + root.item.title;
+    placeholder: "Выбери запись";
+    items: root.item.options;
+    hints: root.item.hints;
+    current: root.item.index;
+    add-text: "Новая запись";
+    clear-text: root.item.index >= 0 ? "Без записи" : "";
+    picked(i) => {
+        QrData.pick(root.number, i);
+    }
+    cleared => {
+        QrData.pick(root.number, -1);
+    }
+    add => {
+        QrData.open-new(root.number);
+    }
+}
+
+component QrRowView inherits VerticalLayout {
+    in property <QrRow> item;
+    in property <int> number;
+    property <bool> wide: Screen.width >= 700px;
+    spacing: 8px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            preferred-width: 1px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.item.title;
+                    color: Theme.ink;
+                    font-size: 15px;
+                    font-weight: 500;
+                    horizontal-stretch: 0;
+                    max-width: 260px;
+                    overflow: elide;
+                }
+                Caption {
+                    text: root.item.login;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+            }
+            if root.item.note != "": Text {
+                text: root.item.note;
+                color: root.item.warn ? Theme.warn : Theme.sec;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+        if root.wide && root.item.fits: QrPick {
+            item: root.item;
+            number: root.number;
+            width: 400px;
+        }
+    }
+    if !root.wide && root.item.fits: QrPick {
+        item: root.item;
+        number: root.number;
+    }
+    if QrData.new-row == root.number: NewRecord { }
+}
+
+// Содержимое окна «Коды из QR».
+export component QrIntake inherits VerticalLayout {
+    spacing: 12px;
+    HorizontalLayout {
+        spacing: 16px;
+        QrSource {
+            horizontal-stretch: 0;
+        }
+        if Screen.width >= 700px: Text {
+            text: QrData.stats;
+            color: Theme.sec;
+            font-size: 14px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+    if Screen.width < 700px && QrData.stats != "": Hint {
+        text: QrData.stats;
+    }
+    if QrData.missing != "": Hint {
+        text: QrData.missing;
+        color: Theme.warn;
+    }
+    if QrData.rows.length == 0: Hint {
+        text: "Подойдёт QR с сайта или из Google Authenticator («Перенос аккаунтов» → «Экспорт аккаунтов»). Снимок экрана — Win+Shift+S.";
+    }
+    if QrData.rows.length > 0: VerticalLayout {
+        for row[i] in QrData.rows: VerticalLayout {
+            Rectangle {
+                height: 1px;
+                background: Theme.line2;
+            }
+            QrRowView {
+                item: row;
+                number: i;
+            }
+        }
+    }
+}
+// Содержимое окна «Перенос кода в аутентификатор».
+export component QrExport inherits VerticalLayout {
+    spacing: 16px;
+    Segmented {
+        items: ["QR-код", "Ключ текстом"];
+        current <=> QrData.export-tab;
+    }
+    if QrData.export-tab == 0: VerticalLayout {
+        spacing: 14px;
+        Hint {
+            text: "В аутентификаторе нажми «+», выбери «Сканировать QR-код» и наведи камеру.";
+        }
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 264px;
+                height: 264px;
+                border-radius: 12px;
+                background: white;
+                Image {
+                    width: 252px;
+                    height: 252px;
+                    source: QrData.picture;
+                    image-fit: contain;
+                    accessible-label: "QR-код для аутентификатора";
+                }
+            }
+        }
+        FlexboxLayout {
+            spacing: 8px;
+            Btn {
+                text: "Сохранить картинку";
+                icon: Icons.download;
+                clicked => {
+                    QrData.save-picture();
+                }
+            }
+            Btn {
+                text: "Копировать картинку";
+                icon: Icons.copy;
+                clicked => {
+                    QrData.copy-picture();
+                }
+            }
+        }
+    }
+    if QrData.export-tab == 1: VerticalLayout {
+        spacing: 14px;
+        Hint {
+            text: "В аутентификаторе нажми «+», выбери «Ввести ключ настройки», тип ключа — «По времени».";
+        }
+        VerticalLayout {
+            spacing: 6px;
+            Caption {
+                text: "Название";
+            }
+            Text {
+                text: QrData.export-name;
+                color: Theme.ink;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            Caption {
+                text: "Ключ";
+            }
+            Text {
+                text: QrData.export-key;
+                color: Theme.ink;
+                font-family: Theme.mono;
+                font-size: 18px;
+                wrap: word-wrap;
+            }
+        }
+        FlexboxLayout {
+            spacing: 8px;
+            Btn {
+                text: "Копировать ключ";
+                icon: Icons.copy;
+                clicked => {
+                    QrData.copy-key();
+                }
+            }
+            Btn {
+                text: "Копировать ссылку";
+                icon: Icons.link;
+                clicked => {
+                    QrData.copy-link();
+                }
+            }
+        }
+    }
+    Hint {
+        text: "Любой, у кого есть этот QR-код или ключ, сможет получать твои коды. Не отправляй их в чаты.";
+    }
+}

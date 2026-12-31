@@ -2,6 +2,8 @@
 // Все цвета интерфейса берутся отсюда. Theme.dark — выбранная тема, Theme.k — плавный переход между ними
 // (1 — тёмная, 0 — светлая): при переключении его ведёт таймер из src\main.rs, и цвета перетекают.
 
+import { ScrollView } from "std-widgets.slint";
+
 export global Theme {
     in-out property <bool> dark: true;
     in-out property <float> k: 1;
@@ -78,6 +80,7 @@ export global Icons {
     out property <string> download: "M12 4v12M7 11l5 5l5 -5M4 20h16";
     out property <string> check: "M5 12l5 5l9 -10";
     out property <string> codes: "M6 5h12a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2zM8 10h1M11.5 10h1M15 10h1M8 14h1M11.5 14h1M15 14h1";
+    out property <string> qr: "M4 4h6v6h-6zM14 4h6v6h-6zM4 14h6v6h-6zM14 14h2v2M20 14v2h-2M14 20v-1M18 20h2v-1";
     out property <string> dice: "M4 12a8 8 0 0 1 14 -5.3M20 12a8 8 0 0 1 -14 5.3M18 3v4h-4M6 21v-4h4";
     out property <string> send: "M4 12l16 -8l-6 16l-2 -7l-8 -1z";
     out property <string> sparkle:"M12 3l1.8 5.2l5.2 1.8l-5.2 1.8l-1.8 5.2l-1.8 -5.2l-5.2 -1.8l5.2 -1.8z";
@@ -117,7 +120,9 @@ export component Btn inherits Rectangle {
     in property <bool> warn;
     in property <length> h: 40px;
     in property <bool> can-shrink;
+    in property <bool> enabled: true;
     callback clicked;
+    opacity: root.enabled ? 1 : 0.4;
     height: root.h;
     horizontal-stretch: 0;
     border-radius: 10px;
@@ -131,8 +136,11 @@ export component Btn inherits Rectangle {
     border-color: Theme.line3;
     accessible-role: button;
     accessible-label: root.text != "" ? root.text : root.label;
+    accessible-enabled: root.enabled;
     accessible-action-default => {
-        root.clicked();
+        if (root.enabled) {
+            root.clicked();
+        }
     }
     HorizontalLayout {
         padding-left: root.flat ? 8px : 14px;
@@ -157,7 +165,8 @@ export component Btn inherits Rectangle {
         }
     }
     ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => {
             root.clicked();
         }
@@ -619,6 +628,8 @@ export component FocusTrap inherits FocusScope {
     // курсор ставит первое поле самого окна
     in property <bool> field-first;
     callback escape();
+    // Ctrl+V мимо поля ввода
+    callback paste();
     init => {
         if (!root.field-first) {
             root.focus();
@@ -627,6 +638,10 @@ export component FocusTrap inherits FocusScope {
     key-pressed(e) => {
         if (e.text == Key.Escape) {
             root.escape();
+            return accept;
+        }
+        if (e.modifiers.control && (e.text.to-lowercase() == "v" || e.text.to-lowercase() == "м")) {
+            root.paste();
             return accept;
         }
         if (e.text == Key.Tab || (e.text == Key.Backtab && !root.has-focus)) {
@@ -642,6 +657,341 @@ export component FocusTrap inherits FocusScope {
         height: 1px;
         focus-gained => {
             root.focus();
+        }
+    }
+}
+
+// Найденная строка списка и её номер в полном списке.
+export struct PickItem {
+    index: int,
+    text: string,
+    // пометка справа: профиль, «есть другой код»
+    hint: string,
+}
+
+export global PickSearch {
+    // поиск такой же, как в хранилище; обработчик в src\main.rs
+    pure callback find(/* items */ [string], /* hints */ [string], /* query */ string) -> [PickItem];
+}
+
+component PickLine inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    // список только что открылся: второй щелчок двойного щелчка в строку не попадает
+    in property <bool> ready;
+    in property <string> icon;
+    in property <bool> active;
+    in property <bool> chosen;
+    callback clicked();
+    callback hovered();
+    height: 36px;
+    border-radius: 7px;
+    background: root.active ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                d: root.icon;
+                tint: Theme.accent;
+                size: 16px;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.icon != "" ? Theme.accent : Theme.ink;
+            font-size: 14px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: Theme.sec;
+            font-size: 13px;
+            vertical-alignment: center;
+            max-width: 190px;
+            overflow: elide;
+        }
+        if root.chosen: VerticalLayout {
+            alignment: center;
+            Icon {
+                d: Icons.check;
+                tint: Theme.accent;
+                size: 16px;
+            }
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.ready) {
+                root.clicked();
+            }
+        }
+        changed mouse-y => {
+            if (root.ready && self.has-hover) {
+                root.hovered();
+            }
+        }
+    }
+}
+
+component PickBody inherits Rectangle {
+    in property <[string]> items;
+    in property <[string]> hints;
+    in property <int> current;
+    in property <string> add-text;
+    in property <string> clear-text;
+    in property <length> list-height;
+    callback picked(int);
+    callback add();
+    callback cleared();
+    callback leave();
+    property <string> query;
+    property <[PickItem]> found: PickSearch.find(root.items, root.hints, root.query);
+    // отмеченная строка; меньше нуля — строки над списком
+    property <int> mark;
+    property <int> above: (root.add-text != "" ? 1 : 0) + (root.clear-text != "" ? 1 : 0);
+    property <bool> ready;
+    Timer {
+        interval: 350ms;
+        running: !root.ready;
+        triggered => {
+            root.ready = true;
+        }
+    }
+    background: Theme.surface;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: Theme.line3;
+    init => {
+        field.focus-field();
+        if (root.current > 0) {
+            root.go(root.current);
+        }
+    }
+    function go(to: int) {
+        root.mark = max(-root.above, min(to, root.found.length - 1));
+        if (root.mark < 0) {
+            return;
+        }
+        if (root.mark * 36px + sv.content-y < 0px) {
+            sv.content-y = -root.mark * 36px;
+        } else if ((root.mark + 1) * 36px + sv.content-y > sv.visible-height) {
+            sv.content-y = sv.visible-height - (root.mark + 1) * 36px;
+        }
+    }
+    FocusScope {
+        capture-key-pressed(e) => {
+            if (e.text == Key.UpArrow) {
+                root.go(root.mark - 1);
+                return accept;
+            }
+            if (e.text == Key.DownArrow) {
+                root.go(root.mark + 1);
+                return accept;
+            }
+            if (e.text == Key.Return) {
+                if (root.mark >= 0 && root.mark < root.found.length) {
+                    root.picked(root.found[root.mark].index);
+                } else if (root.mark == -1 && root.clear-text != "") {
+                    root.cleared();
+                } else if (root.mark < 0 && root.add-text != "") {
+                    root.add();
+                }
+                return accept;
+            }
+            if (e.text == Key.Escape || e.text == Key.Tab || e.text == Key.Backtab) {
+                root.leave();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            field := Input {
+                height: 38px;
+                placeholder: "Поиск";
+                text <=> root.query;
+                edited => {
+                    // ничего не нашлось — остаётся завести новую запись
+                    root.mark = root.found.length > 0 ? 0 : -root.above;
+                    sv.content-y = 0px;
+                }
+            }
+            if root.add-text != "": PickLine {
+                text: root.add-text;
+                icon: Icons.plus;
+                ready: root.ready;
+                active: root.mark < 0 && root.mark == -root.above;
+                hovered => {
+                    root.mark = -root.above;
+                }
+                clicked => {
+                    root.add();
+                }
+            }
+            if root.clear-text != "": PickLine {
+                text: root.clear-text;
+                icon: Icons.trash;
+                ready: root.ready;
+                active: root.mark == -1;
+                hovered => {
+                    root.mark = -1;
+                }
+                clicked => {
+                    root.cleared();
+                }
+            }
+            Rectangle {
+                height: root.list-height;
+                sv := ScrollView {
+                    // отметка не уезжает за край, когда список крутят колесом
+                    changed content-y => {
+                        if (root.mark >= 0 && root.mark * 36px + self.content-y < -1px) {
+                            root.mark = ceil(-self.content-y / 36px);
+                        } else if (root.mark >= 0 && (root.mark + 1) * 36px + self.content-y > self.visible-height + 1px) {
+                            root.mark = max(0, floor((self.visible-height - self.content-y) / 36px) - 1);
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        for item[i] in root.found: PickLine {
+                            text: item.text;
+                            hint: item.hint;
+                            ready: root.ready;
+                            active: root.mark == i;
+                            chosen: root.current == item.index;
+                            clicked => {
+                                root.picked(item.index);
+                            }
+                            hovered => {
+                                root.mark = i;
+                            }
+                        }
+                    }
+                }
+                if root.found.length == 0: Text {
+                    text: "Ничего не нашлось";
+                    color: Theme.sec;
+                    font-size: 14px;
+                }
+            }
+        }
+    }
+}
+
+// Список с поиском. Выбор только сообщает: `current` меняет тот, кто его показал.
+export component PickList inherits Rectangle {
+    in property <[string]> items;
+    in property <[string]> hints;
+    in property <int> current: -1;
+    in property <string> placeholder: "Выбери";
+    in property <string> label;
+    // строки над списком: новая запись, снять выбор
+    in property <string> add-text;
+    in property <string> clear-text;
+    callback picked(int);
+    callback add();
+    callback cleared();
+    property <bool> chosen: root.current >= 0 && root.current < root.items.length;
+    property <length> list-height: max(1, min(root.items.length, 7)) * 36px;
+    height: 40px;
+    min-width: 0px;
+    border-radius: 9px;
+    background: Theme.field;
+    border-width: 1px;
+    border-color: fs.has-focus ? Theme.accent : (ta.has-hover ? Theme.line3 : Theme.line2);
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.chosen ? root.items[root.current] : "";
+    accessible-action-expand => {
+        popup.show();
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            text: root.chosen ? root.items[root.current] : root.placeholder;
+            color: root.chosen ? Theme.ink : Theme.sec;
+            font-size: 15px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        if root.chosen && root.hints.length > root.current && root.hints[root.current] != "": Text {
+            text: root.hints[root.current];
+            color: Theme.sec;
+            font-size: 13px;
+            vertical-alignment: center;
+            max-width: 150px;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                d: Icons.down;
+                tint: Theme.sec;
+                size: 16px;
+            }
+        }
+    }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == Key.Space || e.text == Key.DownArrow) {
+                popup.show();
+                return accept;
+            }
+            return reject;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                fs.focus();
+                popup.show();
+            }
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: max(root.width, 240px);
+        height: root.list-height + 38px + 12px + 4px + (root.add-text != "" ? 40px : 0px) + (root.clear-text != "" ? 40px : 0px);
+        close-policy: close-on-click-outside;
+        PickBody {
+            items: root.items;
+            hints: root.hints;
+            current: root.current;
+            add-text: root.add-text;
+            clear-text: root.clear-text;
+            list-height: root.list-height;
+            picked(i) => {
+                popup.close();
+                root.picked(i);
+            }
+            add => {
+                popup.close();
+                root.add();
+            }
+            cleared => {
+                popup.close();
+                root.cleared();
+            }
+            leave => {
+                popup.close();
+            }
         }
     }
 }

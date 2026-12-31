@@ -30,6 +30,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("тинькофф", "т-банк"),
 ];
 
+/// Как сервис записывают на самом деле, если слово — его обиходное название целиком.
+pub fn known_name(word: &str) -> Option<&'static str> {
+    ALIASES.iter().find(|(from, _)| *from == word).map(|(_, to)| *to)
+}
+
 /// «озон», а также «на озоне», «в стиме»: у названий от четырёх букв бывает окончание.
 fn alias(word: &str) -> Option<&'static str> {
     let ending = |from: &str| word.strip_prefix(from).is_some_and(|rest| rest.chars().count() <= 2);

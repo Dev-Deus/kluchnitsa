@@ -1,6 +1,6 @@
 [package]
 name = "kluchnitsa"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 description = "Ключница — локальный менеджер паролей"
 publish = false
@@ -22,6 +22,9 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc", "zero
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 zeroize = "1"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+qrcodegen = "1.8"
+rqrr = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
@@ -35,6 +38,11 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 [profile.dev.package.chacha20]
+opt-level = 3
+# То же с чтением QR с больших фото.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.rqrr]
 opt-level = 3
 
 [profile.release]

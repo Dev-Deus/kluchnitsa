@@ -1,14 +1,16 @@
 // Главное окно Ключницы: шапка с вкладками, «Хранилище» в три колонки и диалоги.
 
-import { ScrollView, ComboBox, Palette } from "std-widgets.slint";
-import { Theme, Screen, FocusTrap, Icons, Icon, Btn, IconBtn, SecretButtons, Chip, Card, Divider, Input, Memo, SelText, Field, Segmented } from "theme.slint";
-export { Theme, Edit, Pasted } from "theme.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
+import { Theme, Screen, FocusTrap, Icons, Icon, Btn, IconBtn, SecretButtons, Chip, Card, Divider, Input, Memo, SelText, Field, Segmented, PickList } from "theme.slint";
+export { Theme, Edit, Pasted, PickSearch, PickItem } from "theme.slint";
 import { HomeView, HomeData } from "home.slint";
 export { HomeData, PersonTile, AttentionItem, SharedProgress, RecentItem, SearchResult } from "home.slint";
 import { AssistantView, ChatData } from "assistant.slint";
 export { ChatData, ChatItem } from "assistant.slint";
 import { LockScreen, LockData } from "lock.slint";
 export { LockData } from "lock.slint";
+import { QrSource, QrIntake, QrExport, QrData } from "codes.slint";
+export { QrData, QrRow } from "codes.slint";
 
 export struct NavItem {
     id: int,
@@ -550,6 +552,7 @@ component CodeActions inherits FlexboxLayout {
     in property <bool> has-backup;
     callback totp();
     callback backup();
+    callback export();
     spacing: 4px;
     Btn {
         text: root.has-totp ? "Ключ приложения" : "Добавить ключ приложения";
@@ -557,6 +560,14 @@ component CodeActions inherits FlexboxLayout {
         h: 36px;
         clicked => {
             root.totp();
+        }
+    }
+    if root.has-totp: Btn {
+        text: "Экспорт кода";
+        flat: true;
+        h: 36px;
+        clicked => {
+            root.export();
         }
     }
     Btn {
@@ -636,6 +647,11 @@ component DialogShell inherits Rectangle {
     in property <string> ok-text: "Сохранить";
     in property <string> ok-icon;
     in property <bool> ok-warn;
+    in property <bool> ok-enabled: true;
+    // держать конец на виду, когда содержимое растёт
+    in property <bool> follow-end: true;
+    // низ того, что должно быть видно, от верха окна; 0 — ничего
+    in property <length> reveal;
     in property <string> cancel-text: "Отмена";
     in property <bool> field-first: true;
     // Esc закрывает окно, кроме тех, где пропал бы длинный набранный текст
@@ -646,6 +662,9 @@ component DialogShell inherits Rectangle {
     callback ok();
     callback cancel();
     callback extra();
+    callback paste();
+    // Esc, когда само окно он не закрывает
+    callback escaped();
     property <length> pad: Screen.narrow ? 20px : 28px;
     property <length> margin: Screen.narrow ? 12px : 24px;
     // появление: затемнение проступает, карточка чуть поднимается
@@ -666,7 +685,12 @@ component DialogShell inherits Rectangle {
       escape => {
           if (root.esc-closes) {
               root.cancel();
+          } else {
+              root.escaped();
           }
+      }
+      paste => {
+          root.paste();
       }
       Rectangle {
         width: min(root.card-width, root.width - 2 * root.margin);
@@ -694,8 +718,14 @@ component DialogShell inherits Rectangle {
                 // если был виден конец, он остаётся виден, пока поле внизу растёт вместе с текстом
                 property <length> full: body.preferred-height;
                 property <length> last-full;
+                property <length> reveal: root.reveal;
+                changed reveal => {
+                    if (self.reveal > self.absolute-position.y + self.visible-height) {
+                        self.content-y = max(self.visible-height - self.full, self.content-y - (self.reveal - self.absolute-position.y - self.visible-height) - 8px);
+                    }
+                }
                 changed full => {
-                    if (self.last-full > 0px && self.content-y <= self.visible-height - self.last-full + 2px) {
+                    if (root.follow-end && self.last-full > 0px && self.content-y <= self.visible-height - self.last-full + 2px) {
                         self.content-y = min(0px, self.visible-height - self.full);
                     }
                     self.last-full = self.full;
@@ -746,11 +776,12 @@ component DialogShell inherits Rectangle {
                             root.cancel();
                         }
                     }
-                    Btn {
+                    if root.ok-text != "": Btn {
                         text: root.ok-text;
                         icon: root.ok-icon;
                         primary: !root.ok-warn;
                         warn: root.ok-warn;
+                        enabled: root.ok-enabled;
                         h: 44px;
                         horizontal-stretch: 0;
                         clicked => {
@@ -973,6 +1004,9 @@ export component AppWindow inherits Window {
     in-out property <string> codes-text;
     in-out property <string> totp-input;
     in property <bool> totp-exists;
+    // что прочитано из QR в поле ключа
+    in-out property <string> totp-note;
+    in property <bool> totp-note-warn;
     in property <string> confirm-text;
     in property <string> confirm-title;
     in property <string> confirm-button;
@@ -998,6 +1032,7 @@ export component AppWindow inherits Window {
     callback open-shared(int, int);
     callback open-codes();
     callback open-totp();
+    callback open-qr();
     callback import-excel();
     callback export-excel();
     callback form-selection-changed();
@@ -1241,6 +1276,14 @@ export component AppWindow inherits Window {
                             h: 44px;
                             clicked => {
                                 root.export-excel();
+                            }
+                        }
+                        Btn {
+                            text: "Коды из QR";
+                            icon: Icons.qr;
+                            h: 44px;
+                            clicked => {
+                                root.open-qr();
                             }
                         }
                     }
@@ -1734,6 +1777,9 @@ export component AppWindow inherits Window {
                                         totp => {
                                             root.open-totp();
                                         }
+                                        export => {
+                                            QrData.open-export();
+                                        }
                                         backup => {
                                             root.open-codes();
                                         }
@@ -1744,6 +1790,9 @@ export component AppWindow inherits Window {
                                     has-backup: root.detail.has-backup;
                                     totp => {
                                         root.open-totp();
+                                    }
+                                    export => {
+                                        QrData.open-export();
                                     }
                                     backup => {
                                         root.open-codes();
@@ -2017,11 +2066,12 @@ export component AppWindow inherits Window {
                 FieldLabel {
                     text: "Профиль";
                 }
-                ComboBox {
-                    height: 40px;
-                    model: root.form-people;
-                    current-index <=> root.form-person-index;
-                    selected(v) => {
+                PickList {
+                    label: "Профиль";
+                    items: root.form-people;
+                    current: root.form-person-index;
+                    picked(i) => {
+                        root.form-person-index = i;
                         root.form-selection-changed();
                     }
                 }
@@ -2033,11 +2083,12 @@ export component AppWindow inherits Window {
                 FieldLabel {
                     text: "Категория";
                 }
-                ComboBox {
-                    height: 40px;
-                    model: root.form-categories;
-                    current-index <=> root.form-category-index;
-                    selected(v) => {
+                PickList {
+                    label: "Категория";
+                    items: root.form-categories;
+                    current: root.form-category-index;
+                    picked(i) => {
+                        root.form-category-index = i;
                         root.form-selection-changed();
                     }
                 }
@@ -2369,10 +2420,12 @@ export component AppWindow inherits Window {
             FieldLabel {
                 text: "Какую версию исправить";
             }
-            ComboBox {
-                model: root.shared-versions;
-                current-index <=> root.shared-version-index;
-                selected(v) => {
+            PickList {
+                label: "Какую версию исправить";
+                items: root.shared-versions;
+                current: root.shared-version-index;
+                picked(i) => {
+                    root.shared-version-index = i;
                     root.shared-mode-changed();
                 }
             }
@@ -2435,7 +2488,7 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
         title: "Ключ для кодов: " + root.codes-owner;
-        subtitle: "Когда включаешь вход с кодом на сайте, он показывает QR-код и рядом ключ текстом. Вставь сюда этот ключ или ссылку otpauth://. Коды будут те же, что в телефоне.";
+        subtitle: "Вставь снимок QR с сайта (Win+Shift+S, потом Ctrl+V), выбери картинку с ним или впиши ключ.";
         error: root.dialog-error;
         card-width: 580px;
         extra-text: root.totp-exists ? "Удалить ключ" : "";
@@ -2449,6 +2502,13 @@ export component AppWindow inherits Window {
         extra => {
             root.remove-totp();
         }
+        paste => {
+            QrData.paste();
+        }
+        HorizontalLayout {
+            alignment: start;
+            QrSource { }
+        }
         VerticalLayout {
             spacing: 6px;
             FieldLabel {
@@ -2461,11 +2521,64 @@ export component AppWindow inherits Window {
                 accepted => {
                     root.save-totp();
                 }
+                edited => {
+                    root.totp-note = "";
+                }
                 text <=> root.totp-input;
                 placeholder: "JBSW Y3DP EHPK 3PXP";
                 font-size: 16px;
             }
+            if root.totp-note != "": Text {
+                text: root.totp-note;
+                color: root.totp-note-warn ? Theme.warn : Theme.sec;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
         }
+    }
+
+    if root.dialog == 10: DialogShell {
+        width: root.width;
+        height: root.height;
+        title: "Коды из QR";
+        field-first: false;
+        error: root.dialog-error;
+        card-width: 880px;
+        esc-closes: QrData.changes == 0 && QrData.new-row < 0;
+        escaped => {
+            if (QrData.new-row >= 0) {
+                QrData.cancel-new();
+            }
+        }
+        cancel-text: QrData.changes > 0 ? "Отмена" : "Закрыть";
+        ok-text: QrData.rows.length > 0 ? "Сохранить" : "";
+        ok-enabled: QrData.changes > 0;
+        follow-end: false;
+        reveal: QrData.new-row >= 0 ? QrData.form-bottom : 0px;
+        ok => {
+            QrData.save();
+        }
+        cancel => {
+            root.close-dialog();
+        }
+        paste => {
+            QrData.paste();
+        }
+        QrIntake { }
+    }
+
+    if root.dialog == 11: DialogShell {
+        width: root.width;
+        height: root.height;
+        title: "Экспорт кода: " + root.codes-owner;
+        field-first: false;
+        card-width: 520px;
+        cancel-text: "Закрыть";
+        ok-text: "";
+        cancel => {
+            root.close-dialog();
+        }
+        QrExport { }
     }
 
     if root.dialog == 7: DialogShell {

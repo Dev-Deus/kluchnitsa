@@ -5,6 +5,7 @@ mod agent;
 mod changes;
 mod chat;
 mod clipboard;
+mod codes;
 mod crypto;
 mod demo;
 mod excel;
@@ -12,6 +13,9 @@ mod home;
 mod llm;
 mod lock;
 mod model;
+#[cfg(debug_assertions)]
+mod offscreen;
+mod qr;
 mod search;
 mod storage;
 mod totp;
@@ -25,7 +29,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use model::{Account, BackupCode, Category, CategoryKind, Person, Vault};
 use storage::{Opened, Store};
@@ -43,6 +47,10 @@ pub struct App {
     pub form_edit: Option<u64>,
     pub form_people: Vec<u64>,
     pub form_categories: Vec<u64>,
+    /// Категория записи в форме, какой её выбрал человек: профиль можно сменить и вернуть обратно.
+    pub form_wish: u64,
+    /// Категорию в форме выбирали из списка: переключатель «Аккаунт / Ключ» её не трогает.
+    pub form_picked: bool,
     pub shared_target: (u64, u64),
     /// Версии общего пароля в окне правки, новые первыми.
     pub shared_versions: Vec<u32>,
@@ -57,6 +65,8 @@ pub struct App {
     pub confirm_from: i32,
     /// Аккаунт, для которого открыто окно кодов: пока оно открыто, выбор в списке мог смениться.
     pub codes_for: u64,
+    /// Коды, прочитанные из QR в открытом окне.
+    pub intake: codes::Intake,
     pub home_query: String,
     pub totp_window: u64,
     pub chat: chat::Chat,
@@ -126,6 +136,11 @@ struct Args {
     ask: Vec<String>,
     /// Для `--ask`: каждый вопрос задаётся в новом разговоре.
     fresh: bool,
+    /// Для разработки: загрузить коды из этих картинок, а вместе с `--select` — ключ в выбранный аккаунт.
+    qr: Vec<PathBuf>,
+    /// Для разработки: выполнить шаги из файла без окна на экране, см. offscreen.rs.
+    #[cfg(debug_assertions)]
+    steps: Option<PathBuf>,
     /// Для разработки: открыть вкладку ассистента и сразу задать вопрос.
     chat: Option<String>,
     /// Для разработки и `--ask`: мастер-пароль без окна входа (только на выдуманных данных).
@@ -188,6 +203,9 @@ fn parse_args() -> Result<Args> {
     let mut query = None;
     let mut ask = Vec::new();
     let mut fresh = false;
+    let mut qr = Vec::new();
+    #[cfg(debug_assertions)]
+    let mut steps = None;
     let mut chat = None;
     let mut password = None;
     let mut it = std::env::args().skip(1);
@@ -199,6 +217,9 @@ fn parse_args() -> Result<Args> {
             "--query" => query = Some(it.next().context("после --query нужен текст поиска")?),
             "--ask" => ask.push(it.next().context("после --ask нужен вопрос")?),
             "--fresh" => fresh = true,
+            "--qr" => qr.push(PathBuf::from(it.next().context("после --qr нужна картинка")?)),
+            #[cfg(debug_assertions)]
+            "--steps" => steps = Some(PathBuf::from(it.next().context("после --steps нужен файл")?)),
             "--chat" => chat = Some(it.next().context("после --chat нужен вопрос")?),
             "--password" => password = Some(it.next().context("после --password нужен пароль")?),
             other => return Err(anyhow!("непонятный параметр запуска: {other}")),
@@ -212,7 +233,19 @@ fn parse_args() -> Result<Args> {
             exe.parent().map(|p| p.join("data")).context("не удалось найти папку программы")?
         }
     };
-    Ok(Args { data_dir, demo, select, query, ask, fresh, chat, password })
+    Ok(Args {
+        data_dir,
+        demo,
+        select,
+        query,
+        ask,
+        fresh,
+        qr,
+        #[cfg(debug_assertions)]
+        steps,
+        chat,
+        password,
+    })
 }
 
 fn main() {
@@ -252,6 +285,13 @@ macro_rules! on_home {
 macro_rules! on_chat {
     ($ui:ident, $app:ident, $setter:ident, |$s:ident, $u:ident $(, $arg:ident)*| $body:block) => {
         on_global!(ChatData, $ui, $app, $setter, |$s, $u $(, $arg)*| $body)
+    };
+}
+
+/// То же для окон с QR-кодами (глобальный объект QrData).
+macro_rules! on_qr {
+    ($ui:ident, $app:ident, $setter:ident, |$s:ident, $u:ident $(, $arg:ident)*| $body:block) => {
+        on_global!(QrData, $ui, $app, $setter, |$s, $u $(, $arg)*| $body)
     };
 }
 
@@ -315,6 +355,26 @@ fn open_in_vault(s: &mut App, ui: &AppWindow, person: u64, category: u64, accoun
 fn clear_search(s: &mut App, ui: &AppWindow) {
     s.search.clear();
     ui.set_search_text(SharedString::new());
+}
+
+/// Коды из буфера: снимок экрана, файлы или ссылка.
+fn paste_qr(ui: &AppWindow) {
+    match codes::Pasted::take() {
+        Ok(pasted) => codes::read_later(ui, move || pasted.read()),
+        Err(e) => ui.set_dialog_error(format!("{e:#}").into()),
+    }
+}
+
+/// Окно ключа для кодов у выбранного аккаунта.
+fn open_key(s: &mut App, ui: &AppWindow) -> Result<()> {
+    let a = s.selected_account()?;
+    ui.set_codes_owner(a.service.clone().into());
+    ui.set_totp_exists(!a.totp_secret.is_empty());
+    s.codes_for = a.id;
+    codes::forget(s, ui);
+    ui.set_dialog_error(SharedString::new());
+    ui.set_dialog(codes::DIALOG_KEY);
+    Ok(())
 }
 
 /// Показать окно подтверждения поверх того, что сейчас открыто.
@@ -493,6 +553,7 @@ fn open_form(s: &mut App, ui: &AppWindow, edit: Option<u64>) {
     };
     ui.set_form_person_index(s.form_people.iter().position(|x| *x == person).unwrap_or(0) as i32);
     form_categories(s, ui, person, cat);
+    (s.form_wish, s.form_picked) = (cat, false);
     let a = existing.unwrap_or_default();
     ui.set_form_edit(s.form_edit.is_some());
     ui.set_form_kind(if a.is_key() { FORM_KEY } else { 0 });
@@ -667,6 +728,8 @@ fn run() -> Result<()> {
 
     let settings = store.load_settings();
     view::set_dark(!settings.light);
+    #[cfg(debug_assertions)]
+    let screen = args.steps.as_ref().map(|_| offscreen::install()).transpose()?;
     let ui = AppWindow::new().context("не удалось открыть окно")?;
     ui.global::<Theme>().set_dark(!settings.light);
     ui.global::<Theme>().set_k(if settings.light { 0.0 } else { 1.0 });
@@ -689,6 +752,8 @@ fn run() -> Result<()> {
         form_edit: None,
         form_people: Vec::new(),
         form_categories: Vec::new(),
+        form_wish: 0,
+        form_picked: false,
         shared_target: (0, 0),
         shared_versions: Vec::new(),
         shared_typed: HashMap::new(),
@@ -698,6 +763,7 @@ fn run() -> Result<()> {
         confirm: Confirm::Nothing,
         confirm_from: 0,
         codes_for: 0,
+        intake: codes::Intake::default(),
         home_query: args.query.clone().unwrap_or_default(),
         totp_window: 0,
         chat: chat::Chat::new(app_dir),
@@ -712,8 +778,25 @@ fn run() -> Result<()> {
         ui.set_pane(PANE_CARD);
         ui.set_tab(1);
     }
-    ui.global::<Edit>().on_pasted(|text, from, to, one_line| {
-        let clean = clipboard::text().and_then(|clip| util::pasted(&text, from.max(0) as usize, to.max(0) as usize, &clip, one_line));
+    ui.global::<PickSearch>().on_find(|items, hints, query| {
+        let query = query.trim();
+        let fits = |item: &PickItem| {
+            // телефон ищут и цифрами подряд
+            let digits = item.text.split(" · ").filter_map(search::phone_digits).collect::<Vec<_>>().join(" ");
+            query.is_empty() || search::matches(&format!("{} {digits} {}", item.text, item.hint), query)
+        };
+        let all = items.iter().enumerate().map(|(i, text)| PickItem { index: i as i32, text, hint: hints.row_data(i).unwrap_or_default() });
+        ModelRc::new(VecModel::from(all.filter(fits).collect::<Vec<_>>()))
+    });
+    let weak = ui.as_weak();
+    ui.global::<Edit>().on_pasted(move |text, from, to, one_line| {
+        let clip = clipboard::text();
+        // в поле ключа вместо текста можно вставить снимок с QR-кодом
+        if clip.is_none() && weak.upgrade().is_some_and(|u| u.get_dialog() == codes::DIALOG_KEY) {
+            slint::Timer::single_shot(Duration::ZERO, || with_app(|_, u| paste_qr(u)));
+            return Pasted::default();
+        }
+        let clean = clip.and_then(|clip| util::pasted(&text, from.max(0) as usize, to.max(0) as usize, &clip, one_line));
         match clean {
             Some((text, caret)) => Pasted { own: true, text: text.into(), caret: caret as i32 },
             None => Pasted::default(),
@@ -808,13 +891,15 @@ fn run() -> Result<()> {
         let cat = s.form_categories.get(u.get_form_category_index().max(0) as usize).copied().unwrap_or(0);
         // выбрали другой профиль: у него свои категории
         if s.vault.category(cat).is_none_or(|c| c.person_id != person) {
-            form_categories(s, &u, person, cat);
+            form_categories(s, &u, person, s.form_wish);
+        } else {
+            (s.form_wish, s.form_picked) = (cat, true);
         }
         form_recalc(s, &u);
     });
     on!(ui, app, on_form_kind_changed, |s, u| {
         // новый ключ удобнее сразу положить к остальным ключам
-        if u.get_form_kind() == FORM_KEY && s.category == 0 {
+        if u.get_form_kind() == FORM_KEY && s.category == 0 && !s.form_picked && s.form_edit.is_none() {
             let v = &s.vault;
             let person = s.form_people.get(u.get_form_person_index().max(0) as usize).copied().unwrap_or(0);
             let own = || v.categories_of(person).find(|c| c.kind == CategoryKind::Individual).map(|c| c.id);
@@ -851,6 +936,7 @@ fn run() -> Result<()> {
                 a.updated = util::now();
                 let message = format!("Ключ для кодов «{}» удалён", a.service);
                 s.save_keeping_copy()?;
+                codes::forget(s, &u);
                 u.set_dialog(0);
                 view::status(&u, message);
                 return Ok(());
@@ -1126,17 +1212,17 @@ fn run() -> Result<()> {
         view::status(&u, format!("Сохранено резервных кодов: {n}"));
     });
     on!(ui, app, on_open_totp, |s, u| {
-        let a = s.selected_account()?;
-        u.set_codes_owner(a.service.clone().into());
-        u.set_totp_exists(!a.totp_secret.is_empty());
-        s.codes_for = a.id;
-        u.set_totp_input(SharedString::new());
-        u.set_dialog_error(SharedString::new());
-        u.set_dialog(6);
+        open_key(s, &u)?;
     });
     on!(ui, app, on_save_totp, |s, u| {
+        // набор из Google Authenticator, вставленный ссылкой
+        if totp::is_set(&u.get_totp_input()) {
+            let link = u.get_totp_input().to_string();
+            codes::take(s, &u, codes::Texts { found: vec![link], ..Default::default() });
+            return Ok(());
+        }
         if let Some(what) = totp::unusual(&u.get_totp_input()) {
-            u.set_dialog_error(format!("Ссылка для кодов другого вида ({what}). Ключница считает только обычные: 6 цифр, шаг 30 секунд, SHA-1").into());
+            u.set_dialog_error(format!("Не подойдёт: {what}. Нужны обычные коды: 6 цифр, шаг 30 с, SHA-1").into());
             return Ok(());
         }
         let Some(secret) = totp::normalize_secret(&u.get_totp_input()) else {
@@ -1147,6 +1233,7 @@ fn run() -> Result<()> {
         a.totp_secret = secret;
         a.updated = util::now();
         s.save_keeping_copy()?;
+        codes::forget(s, &u);
         u.set_dialog(0);
         view::status(&u, "Ключ сохранён. Сверь код с телефоном");
     });
@@ -1157,6 +1244,46 @@ fn run() -> Result<()> {
             a.service
         );
         ask(s, &u, Confirm::RemoveTotp(s.codes_for), "Удалить ключ для кодов?".into(), text);
+    });
+
+    // ---- QR-коды ----
+    on!(ui, app, on_open_qr, |s, u| {
+        codes::open(s, &u);
+    });
+    on_qr!(ui, app, on_from_clipboard, |s, u| {
+        let _ = s;
+        paste_qr(&u);
+    });
+    on_qr!(ui, app, on_pick, |s, u, row, option| {
+        codes::pick(s, &u, row, option);
+    });
+    on_qr!(ui, app, on_save, |s, u| {
+        codes::save(s, &u);
+    });
+    on_qr!(ui, app, on_open_new, |s, u, row| {
+        codes::open_new(s, &u, row);
+    });
+    on_qr!(ui, app, on_new_person_changed, |s, u| {
+        codes::new_person_changed(s, &u);
+    });
+    on_qr!(ui, app, on_create_new, |s, u| {
+        codes::create_new(s, &u);
+    });
+    on_qr!(ui, app, on_cancel_new, |s, u| {
+        let _ = s;
+        codes::cancel_new(&u);
+    });
+    on_qr!(ui, app, on_open_export, |s, u| {
+        codes::open_export(s, &u)?;
+    });
+    on_qr!(ui, app, on_copy_picture, |s, u| {
+        codes::copy_picture(s, &u)?;
+    });
+    on_qr!(ui, app, on_copy_key, |s, u| {
+        codes::copy_key(s, &u)?;
+    });
+    on_qr!(ui, app, on_copy_link, |s, u| {
+        codes::copy_link(s, &u)?;
     });
 
     // ---- главная ----
@@ -1290,6 +1417,9 @@ fn run() -> Result<()> {
         // «Отмена» в вопросе об удалении возвращает в окно, из которого спросили, со всем набранным
         let back = if u.get_dialog() == DIALOG_CONFIRM { s.confirm_from } else { 0 };
         s.confirm = Confirm::Nothing;
+        if back == 0 {
+            codes::forget(s, &u);
+        }
         u.set_dialog(back);
         u.set_dialog_error(SharedString::new());
     });
@@ -1344,6 +1474,41 @@ fn run() -> Result<()> {
         });
     }
 
+    // ---- картинки с QR: то же самое ----
+    {
+        let weak = ui.as_weak();
+        ui.global::<QrData>().on_from_file(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let opened = ui.get_dialog();
+            let files = rfd::FileDialog::new()
+                .set_title("Картинка с QR-кодом")
+                .add_filter("Картинки", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+                .pick_files();
+            // пока выбирали файл, программу могли заблокировать
+            let Some(files) = files.filter(|_| ui.get_dialog() == opened) else { return };
+            codes::read_later(&ui, move || codes::read_files(&files));
+        });
+    }
+    {
+        let app = app.clone();
+        let weak = ui.as_weak();
+        ui.global::<QrData>().on_save_picture(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let picture = codes::export_picture(&app.borrow());
+            let opened = ui.get_dialog();
+            let result = picture.and_then(|(picture, name)| {
+                let dialog = rfd::FileDialog::new().set_title("Куда сохранить картинку с QR").add_filter("PNG", &["png"]).set_file_name(name);
+                let Some(path) = dialog.save_file().filter(|_| ui.get_dialog() == opened) else { return Ok(false) };
+                qr::save(&picture, &path).map(|_| true)
+            });
+            match result {
+                Ok(true) => view::status(&ui, "Картинка сохранена. В ней ключ открытым видом: удали её после переноса"),
+                Ok(false) => {}
+                Err(e) => view::status(&ui, format!("Не удалось сохранить: {e:#}")),
+            }
+        });
+    }
+
     // ---- код из приложения тикает ----
     let timer = slint::Timer::default();
     {
@@ -1356,13 +1521,31 @@ fn run() -> Result<()> {
         });
     }
 
+    if !args.qr.is_empty() && app.borrow().store.is_open() {
+        let mut guard = app.borrow_mut();
+        let s: &mut App = &mut guard;
+        if args.select.is_some() {
+            open_key(s, &ui)?;
+        } else {
+            codes::open(s, &ui);
+        }
+        codes::take(s, &ui, codes::read_files(&args.qr));
+        view::refresh(s, &ui);
+    }
+
     if let Some(q) = args.chat.as_ref().filter(|_| app.borrow().store.is_open()) {
         ui.set_tab(2);
         chat::send(&mut app.borrow_mut(), &ui, q);
         view::refresh(&mut app.borrow_mut(), &ui);
     }
 
+    #[cfg(debug_assertions)]
+    if let (Some(screen), Some(steps)) = (&screen, &args.steps) {
+        ui.show()?;
+        return screen.play(steps);
+    }
     let result = ui.run().context("окно закрылось с ошибкой");
+    clipboard::clear_secret();
     // Модель выгружаем сразу, не дожидаясь выхода из процесса.
     APP.with(|cell| cell.borrow_mut().take());
     app.borrow_mut().chat.server = None;
